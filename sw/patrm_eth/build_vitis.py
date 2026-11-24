@@ -17,6 +17,8 @@ Checks: every template .c file compiled with the required flags, no compiler war
 XSA: environment variable PATRM_XSA if set; else results/hw/patrm_gray.xsa; else the tracked Rev D bundle.
 Step 10.4: PATRM_VARIANT=bayer_a PATRM_REV=d builds from results/hw/bayer_a/rev_d/patrm_bayer_a.xsa and writes
 results/hw/bayer_a/rev_d/patrm_eth.elf (gray and Bayer A jobs; MDIO already on MIO 52/53 in that XSA).
+Set PATRM_OLED=1 with PATRM_VARIANT=bayer_a and PATRM_REV=d to build from the OLED XSA in
+results/hw/bayer_a/rev_d_oled and write patrm_eth.elf there. Leave PATRM_XSA unset for this build.
 """
 import json
 import os
@@ -41,12 +43,19 @@ VARIANT = os.environ.get("PATRM_VARIANT", "gray")
 REV = os.environ.get("PATRM_REV", "d").lower()
 if VARIANT not in ("gray", "bayer_a") or REV not in ("c", "d"):
     raise ValueError("PATRM_VARIANT must be gray|bayer_a; PATRM_REV must be c|d")
+OLED_SETTING = os.environ.get("PATRM_OLED", "0")
+if OLED_SETTING not in ("0", "1"):
+    raise ValueError("PATRM_OLED must be 0 or 1")
+OLED = OLED_SETTING == "1"
+if OLED and (VARIANT != "bayer_a" or REV != "d" or os.environ.get("PATRM_XSA")):
+    raise ValueError("PATRM_OLED=1 requires PATRM_VARIANT=bayer_a, PATRM_REV=d and no PATRM_XSA override")
 if VARIANT == "bayer_a":
-    A_DIR = REPO / "results" / "hw" / "bayer_a" / f"rev_{REV}"
+    suffix = "_oled" if OLED else ""
+    A_DIR = REPO / "results" / "hw" / "bayer_a" / f"rev_{REV}{suffix}"
     XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else A_DIR / "patrm_bayer_a.xsa"
-    WORKSPACE = REPO / "build" / "vitis" / f"patrm_eth_bayer_a_rev{REV}"
+    WORKSPACE = REPO / "build" / "vitis" / f"patrm_eth_bayer_a_rev{REV}{suffix}"
     ELF_OUT = A_DIR / "patrm_eth.elf"
-    PLATFORM = f"patrm_eth_bayer_a_rev{REV}_plat"
+    PLATFORM = f"patrm_eth_bayer_a_rev{REV}{suffix}_plat"
 else:
     XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else REPO / "results" / "hw" / "patrm_gray.xsa"
     if not os.environ.get("PATRM_XSA") and not XSA.is_file():
@@ -69,6 +78,11 @@ IMPORTS = [("sw/patrm_eth", "eth_job.c"), ("sw/patrm_eth", "patrm_eth.h"),
            ("sw/patrm_sw", "patrm_sw.c"), ("sw/patrm_sw", "patrm_sw.h"),
            ("sw/patrm_job", "patrm_jobrun.c"), ("sw/patrm_job", "patrm_jobrun.h"),
            ("sw/include", "patrm_regs.h"), ("sw/include", "patrm_defs.h"), ("sw/include", "patrm_job.h")]
+if OLED:
+    IMPORTS += [("sw/patrm_app", "oled.c"), ("sw/patrm_app", "oled.h")]
+    SETTINGS["USER_COMPILE_OTHER_FLAGS"] += " -DPATRM_OLED=1"
+    REQUIRED_FLAGS += ("-DPATRM_OLED=1",)
+
 # BSP library settings (step 10.1): the buffer sizes of AMD's lwip_tcp_perf_server template
 # (data/lwip_tcp_perf_server.yaml, depends_libs, Vitis 2026.1). DHCP must stay on: create_app_component refuses the
 # template otherwise ("lwip220_dhcp: True expected"). On a direct cable there is no DHCP server, so the template's
@@ -172,6 +186,10 @@ def check_build():
     ours = [c for c in commands if Path(c["file"]).suffix == ".c" and APP in c["file"].replace("\\", "/")]
     if not ours:
         return "no application .c file in compile_commands.json"
+    if OLED:
+        compiled = {Path(c["file"]).name for c in ours}
+        if not {"eth_job.c", "oled.c"}.issubset(compiled):
+            return "eth_job.c or oled.c missing from compile_commands.json"
     for entry in ours:
         words = entry.get("command", "").split()
         missing = [flag for flag in REQUIRED_FLAGS if flag not in words]

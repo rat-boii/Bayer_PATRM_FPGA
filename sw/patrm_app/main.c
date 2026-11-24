@@ -19,6 +19,10 @@
 #include "xil_printf.h"
 #include "xpseudo_asm.h"
 
+#ifdef PATRM_OLED
+#include "oled.h"
+#endif
+
 #define POLL_DELAY_TICKS(hz)   ((uint64_t)(hz) / 1000U)     /* look for a new job every 1 ms */
 #define CACHE_LINE             32U
 
@@ -114,6 +118,10 @@ int main(void)
     Xil_DCacheFlushRange((INTPTR)PATRM_JOB_ADDR, (INTPTR)PATRM_JOB_SIZE);
     dsb();
 
+#ifdef PATRM_OLED
+    oled_init();
+    oled_status(rc == PATRM_RC_OK ? "PATRM READY" : "INIT ERROR", "", "");
+#endif
     patrm_jobrun_header(&dev, &result, 0U, rc);
     publish(&result, 0U);
     if (rc != PATRM_RC_OK) {
@@ -125,7 +133,14 @@ int main(void)
 
     for (;;) {
         wait_for_job(&desc, last_seq);
+#ifdef PATRM_OLED
+        oled_job_status(desc.mode, desc.width, desc.height, "RUNNING", 0U);
+#endif
         patrm_jobrun(&dev, &desc, &result);
+#ifdef PATRM_OLED
+        oled_job_status(desc.mode, desc.width, desc.height,
+                        result.rc == PATRM_RC_OK ? "DONE" : "ERROR", result.cycles);
+#endif
         publish(&result, last_seq);
         last_seq = desc.seq;
         patrm_jobrun_print(&result);

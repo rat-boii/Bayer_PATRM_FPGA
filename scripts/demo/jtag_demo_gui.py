@@ -1,0 +1,576 @@
+"""PATRM Rev D presentation app. Run with python scripts/demo/jtag_demo_gui.py."""
+import ipaddress
+import re
+import subprocess
+import sys
+import tempfile
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import filedialog, ttk
+
+import numpy as np
+from PIL import Image, ImageOps, ImageTk
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from model import patrm, regs
+from model.gen_images import rgb_to_rggb
+from model.gen_transforms import load as load_transforms
+from scripts.board import run_job
+from scripts.eth import eth_link as eth
+from scripts.eth.video_stream import preview_rgb
+
+MODES = {"Grayscale": "gray", "Bayer A": "bayer_a"}
+LINKS = {"JTAG": "jtag", "Ethernet": "eth"}
+TRANSFORMS = {
+    "Rotate 15 deg" if t["name"] == "rot15" else
+    "Rotate 37 deg" if t["name"] == "rot37" else
+    "Identity" if t["name"] == "identity" else t["name"]: t["name"]
+    for t in load_transforms()
+}
+BUNDLES = {"Rev D": "rev_d", "Rev D with OLED": "rev_d_oled"}
+CUSTOM_FILES = "Custom Files"
+ARTIFACTS = ROOT / "results" / "hw" / "bayer_a"
+FILE_TYPES = [("Images", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
+BACKGROUND = "#eef3f6"
+LINE = "#ccd8df"
+FIELD = "#f4f7f9"
+WHITE = "#ffffff"
+INK = "#172d3f"
+MUTED = "#4d6070"
+ACCENT = "#096e63"
+PASS_BG = "#e3f4ec"
+PASS_FG = "#146245"
+FAIL_BG = "#fceae9"
+FAIL_FG = "#972d28"
+
+
+@dataclass(frozen=True)
+class Frame:
+    pixels: bytes
+    width: int
+    height: int
+    mode: str
+
+
+@dataclass(frozen=True)
+class JobResult:
+    expected: bytes
+    output: bytes
+    cycles: int
+    passed: bool
+    log: str
+
+
+def prepare_image(image, width, height, mode):
+    patrm.check_size(width, height, "gray" if mode == "gray" else "bayer")
+    if max(width, height) > regs.MAX_SIZE:
+        raise ValueError(f"Width and height must be at most {regs.MAX_SIZE}.")
+    resized = ImageOps.fit(image.convert("L" if mode == "gray" else "RGB"), (width, height))
+    data = resized.tobytes() if mode == "gray" else rgb_to_rggb(np.asarray(resized)).tobytes()
+    return Frame(data, width, height, mode)
+
+
+def frame_image(data, frame):
+    pixels = np.frombuffer(data, dtype=np.uint8).reshape(frame.height, frame.width)
+    if frame.mode == "bayer_a":
+        pixels = preview_rgb(pixels)
+    return Image.fromarray(pixels)
+
+
+def program_board(link, ip, bit, init, elf):
+    for path, suffix in ((bit, ".bit"), (init, ".tcl"), (elf, ".elf")):
+        if not path.is_file() or path.suffix.lower() != suffix:
+            raise ValueError(f"Select an existing {suffix} file: {path}")
+    args = ["--bit", bit, "--init", init, "--elf", elf]
+    if link == "eth":
+        args.append("--no-run")
+    log = eth.run_xsdb(ROOT / "scripts/board/load_run.tcl", args)
+    if "load_run: DONE" not in log.splitlines():
+        raise RuntimeError(log or "XSDB did not confirm that the FPGA and ELF were loaded.")
+    if link == "eth":
+        mdio_log = eth.run_xsdb(ROOT / "scripts/eth/mdio_mio.tcl", ["--check", "--con"])
+        log += "\n" + mdio_log
+        if "mdio_mio: DONE" not in mdio_log.splitlines():
+            raise RuntimeError(log)
+        wait = eth.wait_ready(ip)
+        log += f"\nEthernet job service ready at {ip} after {wait:.1f} s.\n"
+    return log
+
+
+def run_frame(frame, transform, link, ip):
+    # Reuse the CLI in a child process with its own output directory. A failed
+    # run cannot pick up a prior output, and no demo images are left in the repo.
+    # The Windows XSDB launcher uses delayed expansion, which strips ! from
+    # some Windows temporary paths. Keep the scratch directory under build/.
+    scratch = ROOT / "build"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="patrm-demo-", dir=scratch) as temp:
+        folder = Path(temp)
+        raw = folder / "input.raw"
+        raw.write_bytes(frame.pixels)
+        args = [sys.executable, str(Path(__file__).resolve()), "--board-worker", str(folder),
+                str(raw), transform, str(frame.width), str(frame.height),
+                "--rev", "d", "--mode", frame.mode, "--link", link]
+        if link == "eth":
+            args += ["--ip", ip]
+        proc = subprocess.run(args, cwd=ROOT, capture_output=True, text=True,
+                              errors="replace", timeout=180,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        log = proc.stdout + proc.stderr
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        outcome = lines[-1] if lines else ""
+        if not ((proc.returncode == 0 and outcome == "JOB PASS") or
+                (proc.returncode == 1 and outcome.startswith("JOB FAIL:"))):
+            raise RuntimeError(log.strip() or f"Board runner exited with code {proc.returncode}.")
+        prefix = run_job.run_prefix(False, link, frame.mode)
+        output_dir = folder / f"{prefix}_input_{transform}_{frame.width}x{frame.height}"
+        expected = (output_dir / "expected.raw").read_bytes()
+        output = (output_dir / "output.raw").read_bytes()
+        if len(expected) != len(frame.pixels) or len(output) != len(frame.pixels):
+            raise RuntimeError("Readback or reference has the wrong size.")
+        result = run_job.J.decode_result((output_dir / "result.bin").read_bytes())
+        return JobResult(expected, output, result["cycles"], proc.returncode == 0, log)
+
+
+class Preview(ttk.Frame):
+    def __init__(self, parent, title):
+        super().__init__(parent, style="Card.TFrame", padding=10)
+        ttk.Label(self, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        self.image = None
+        self.photo = None
+        self.surface = tk.Label(self, bg=FIELD, fg=MUTED, text="", width=1, height=1,
+                                font=("Segoe UI", 10), bd=0)
+        self.surface.pack(fill="both", expand=True, pady=(8, 0))
+        self.surface.bind("<Configure>", self._draw)
+
+    def _draw(self, _event=None):
+        if self.image is None or self.surface.winfo_width() < 4 or self.surface.winfo_height() < 4:
+            return
+        bounds = (self.surface.winfo_width() - 4, self.surface.winfo_height() - 4)
+        self.photo = ImageTk.PhotoImage(ImageOps.contain(self.image, bounds))
+        self.surface.configure(image=self.photo, text="")
+
+    def show(self, image=None, placeholder=""):
+        self.image = image
+        if image is None:
+            self.photo = None
+            self.surface.configure(image="", text=placeholder)
+        else:
+            self._draw()
+
+
+class Demo:
+    def __init__(self, root):
+        self.root = root
+        self.worker = ThreadPoolExecutor(max_workers=1)
+        self.future = None
+        self.finished = None
+        self.board = None
+        self.original = None
+        self.prepared = None
+        self.result = None
+        self.verified = False
+        self.controls = {}
+        self.entries = []
+        self.status = tk.StringVar(value="Select matching build files, or use a board already launched in Vitis.")
+        self.board_status = tk.StringVar(value="Board idle")
+        self.single_status = tk.StringVar(value="Choose an image to begin.")
+        self.link = tk.StringVar(value="JTAG")
+        self.bundle = tk.StringVar(value="Rev D with OLED")
+        self.ip = tk.StringVar(value=eth.BOARD_IP)
+        self.paths = {key: tk.StringVar() for key in ("Bitstream", "PS initialization", "ARM ELF")}
+        self.image_path = tk.StringVar(value="No image selected")
+        self.mode = tk.StringVar(value="Grayscale")
+        self.transform = tk.StringVar(value="Rotate 15 deg")
+        self.width, self.height = tk.StringVar(value="128"), tk.StringVar(value="96")
+        self._layout()
+        self._select_bundle()
+        for value in (self.mode, self.width, self.height):
+            value.trace_add("write", self._invalidate_input)
+        self.transform.trace_add("write", self._invalidate_result)
+        for value in (self.ip, *self.paths.values()):
+            value.trace_add("write", self._invalidate_board)
+        self.ip.trace_add("write", lambda *_: self._refresh())
+        self._refresh()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.after(12, self._tick)
+
+    def _layout(self):
+        self.root.title("PATRM | ZedBoard Rev D Demo")
+        width = min(1120, self.root.winfo_screenwidth() - 48)
+        height = min(790, self.root.winfo_screenheight() - 88)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(795, 565)
+        self.root.configure(bg=BACKGROUND)
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(".", font=("Segoe UI", 10))
+        style.configure("TFrame", background=BACKGROUND)
+        style.configure("TLabel", background=BACKGROUND, foreground=INK)
+        style.configure("Card.TFrame", background=WHITE)
+        style.configure("Card.TLabel", background=WHITE, foreground=INK)
+        style.configure("CardTitle.TLabel", background=WHITE, foreground=INK,
+                        font=("Segoe UI Semibold", 12))
+        style.configure("CardCaption.TLabel", background=WHITE, foreground=MUTED)
+        style.configure("TButton", background=WHITE, foreground=INK, bordercolor=LINE,
+                        lightcolor=WHITE, darkcolor=WHITE, padding=(10, 5))
+        style.map("TButton", background=[("disabled", FIELD), ("active", "#e5eef3")],
+                  foreground=[("disabled", "#788996")],
+                  bordercolor=[("focus", ACCENT), ("active", "#9eb1bd")])
+        style.configure("Accent.TButton", background=ACCENT, foreground=WHITE, bordercolor=ACCENT,
+                        lightcolor=ACCENT, darkcolor=ACCENT, padding=(10, 5))
+        style.map("Accent.TButton", background=[("disabled", FIELD), ("active", "#07594f")],
+                  foreground=[("disabled", "#788996")],
+                  bordercolor=[("disabled", LINE), ("focus", "#073f39")])
+        for field in ("TEntry", "TCombobox"):
+            style.configure(field, fieldbackground=WHITE, foreground=INK,
+                            bordercolor=LINE, lightcolor=WHITE, darkcolor=WHITE, padding=3)
+            style.map(field, fieldbackground=[("disabled", FIELD), ("readonly", WHITE)],
+                      bordercolor=[("focus", ACCENT)], foreground=[("disabled", "#788996")])
+        style.configure("TCombobox", selectbackground=WHITE, selectforeground=INK,
+                        background=FIELD, arrowcolor=MUTED)
+        style.configure("TNotebook", background=BACKGROUND, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        style.configure("TNotebook.Tab", background="#dfe8ee", foreground=MUTED,
+                        bordercolor=LINE, padding=(15, 7), font=("Segoe UI Semibold", 10))
+        style.map("TNotebook.Tab", background=[("selected", WHITE), ("active", FIELD)],
+                  foreground=[("selected", ACCENT)], expand=[("selected", (0, 0, 0, 0))])
+        style.configure("Status.TLabel", foreground=MUTED)
+        header = tk.Frame(self.root, bg=INK, padx=18, pady=10)
+        header.pack(fill="x")
+        tk.Label(header, text="PATRM Board Demo", bg=INK, fg=WHITE,
+                 font=("Segoe UI Semibold", 19)).pack(side="left")
+        tk.Label(header, text="ZedBoard Rev D", bg=INK, fg="#bdd5df",
+                 font=("Segoe UI", 10)).pack(side="right")
+        body = ttk.Frame(self.root, padding=(14, 10))
+        body.pack(fill="both", expand=True)
+        self._board_panel(body)
+        tabs = ttk.Notebook(body)
+        tabs.pack(fill="both", expand=True, pady=(9, 0))
+        single = ttk.Frame(tabs, padding=10, style="Card.TFrame")
+        tabs.add(single, text="Single Image")
+        self._single_panel(single)
+        logs = ttk.Frame(tabs, padding=10)
+        tabs.add(logs, text="Operation Log")
+        log_scroll = ttk.Scrollbar(logs)
+        log_scroll.pack(side="right", fill="y")
+        self.log = tk.Text(logs, height=6, wrap="word", font=("Consolas", 9),
+                           background=WHITE, foreground=INK, state="disabled",
+                           yscrollcommand=log_scroll.set, bd=0, padx=9, pady=6)
+        self.log.pack(fill="both", expand=True)
+        log_scroll.configure(command=self.log.yview)
+        ttk.Label(body, textvariable=self.status, style="Status.TLabel", wraplength=830).pack(
+            anchor="w", pady=(7, 0))
+
+    def _style_feedback(self, *_):
+        text = self.single_status.get()
+        if text.startswith("JOB PASS"):
+            bg, fg = PASS_BG, PASS_FG
+        elif text.startswith("JOB FAIL"):
+            bg, fg = FAIL_BG, FAIL_FG
+        else:
+            bg, fg = FIELD, MUTED
+        self.single_feedback.configure(bg=bg, fg=fg)
+
+    def _button(self, parent, key, text, action, primary=False):
+        widget = ttk.Button(parent, text=text, command=action,
+                            style="Accent.TButton" if primary else "TButton")
+        self.controls[key] = widget
+        return widget
+
+    def _combo(self, parent, variable, values, width, callback=None):
+        widget = ttk.Combobox(parent, textvariable=variable, values=tuple(values),
+                              width=width, state="readonly")
+        self.entries.append((widget, "readonly"))
+        if callback:
+            widget.bind("<<ComboboxSelected>>", callback)
+        return widget
+
+    def _entry(self, parent, variable, width=None):
+        widget = ttk.Entry(parent, textvariable=variable, width=width)
+        self.entries.append((widget, "normal"))
+        return widget
+
+    def _board_panel(self, body):
+        box = ttk.Frame(body, style="Card.TFrame", padding=(11, 8))
+        box.pack(fill="x")
+        box.columnconfigure(1, weight=1)
+        header = ttk.Frame(box, style="Card.TFrame")
+        header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 7))
+        ttk.Label(header, text="Board setup", style="CardTitle.TLabel").pack(side="left")
+        self.board_badge = tk.Label(header, textvariable=self.board_status, bg=FIELD, fg=MUTED,
+                                    font=("Segoe UI Semibold", 9), padx=9, pady=3)
+        self.board_badge.pack(side="right")
+        row = ttk.Frame(box, style="Card.TFrame")
+        row.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 5))
+        ttk.Label(row, text="Connection", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(row, self.link, LINKS, 10, self._select_link).pack(side="left", padx=(0, 14))
+        ttk.Label(row, text="Board IP", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self.ip_entry = self._entry(row, self.ip, 16)
+        self.ip_entry.pack(side="left", padx=(0, 14))
+        ttk.Label(row, text="Build preset", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(row, self.bundle, (*BUNDLES, CUSTOM_FILES), 20, self._select_bundle).pack(side="left")
+        for number, (key, suffix) in enumerate(
+                (("Bitstream", ".bit"), ("PS initialization", ".tcl"), ("ARM ELF", ".elf")), 2):
+            ttk.Label(box, text=key, style="Card.TLabel").grid(row=number, column=0, sticky="w", padx=(0, 8))
+            self._entry(box, self.paths[key]).grid(row=number, column=1, sticky="ew", pady=2)
+            self._button(box, key, f"Browse {suffix}",
+                         lambda k=key, s=suffix: self._browse_build(k, s)).grid(
+                             row=number, column=2, sticky="ew", padx=(7, 0))
+        actions = ttk.Frame(box, style="Card.TFrame")
+        actions.grid(row=5, column=1, columnspan=2, sticky="w", pady=(5, 1))
+        self._button(actions, "program", "Program Board", self._program, True).pack(side="left", padx=(0, 7))
+        self._button(actions, "reuse", "Use Running Board", self._reuse).pack(side="left")
+
+    def _single_panel(self, parent):
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 7))
+        self._button(row, "image", "Browse Image...", self._browse_image).pack(side="left", padx=(0, 8))
+        ttk.Label(row, textvariable=self.image_path, style="CardCaption.TLabel").pack(side="left")
+        settings = ttk.Frame(parent, style="Card.TFrame")
+        settings.pack(fill="x", pady=(0, 7))
+        ttk.Label(settings, text="Mode", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(settings, self.mode, MODES, 12).pack(side="left", padx=(0, 12))
+        ttk.Label(settings, text="Image size", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._entry(settings, self.width, 6).pack(side="left")
+        ttk.Label(settings, text="x", style="CardCaption.TLabel").pack(side="left", padx=5)
+        self._entry(settings, self.height, 6).pack(side="left", padx=(0, 12))
+        ttk.Label(settings, text="Transform", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(settings, self.transform, TRANSFORMS, 17).pack(side="left")
+        actions = ttk.Frame(parent, style="Card.TFrame")
+        actions.pack(fill="x", pady=(0, 7))
+        for key, label, action in (
+                ("prepare", "Prepare Input", self._prepare),
+                ("run", "Run One Frame", self._run),
+                ("verify", "Verify Output", self._verify),
+                ("save", "Save Output As...", self._save)):
+            self._button(actions, key, label, action, key == "run").pack(side="left", padx=(0, 7))
+        self.single_feedback = tk.Label(parent, textvariable=self.single_status, anchor="w",
+                                        bg=FIELD, fg=MUTED, padx=10, pady=6,
+                                        font=("Segoe UI Semibold", 10))
+        self.single_feedback.pack(fill="x", pady=(0, 7))
+        self.single_status.trace_add("write", self._style_feedback)
+        self.single_views = self._previews(parent, ("Input", "Expected", "FPGA Output"))
+        for view, hint in zip(self.single_views, ("Browse for an image", "Verify the output", "Run a frame")):
+            view.show(placeholder=hint)
+
+    def _previews(self, parent, labels):
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="both", expand=True)
+        row.rowconfigure(0, weight=1)
+        views = []
+        for index, label in enumerate(labels):
+            row.columnconfigure(index, weight=1, uniform="preview")
+            view = Preview(row, label)
+            view.grid(row=0, column=index, sticky="nsew", padx=(0, 7 if index < len(labels) - 1 else 0))
+            views.append(view)
+        return views
+
+    def _select_bundle(self, _event=None):
+        preset = self.bundle.get()
+        if preset == CUSTOM_FILES:
+            for path in self.paths.values():
+                path.set("")
+            self.status.set("Browse for the bitstream, PS initialization script, and matching ARM ELF.")
+        else:
+            folder = ARTIFACTS / BUNDLES[preset]
+            executable = "patrm_eth.elf" if self.link.get() == "Ethernet" else "patrm_app.elf"
+            for key, filename in zip(self.paths, ("patrm_bayer_a.bit", "ps7_init.tcl", executable)):
+                self.paths[key].set(str(folder / filename))
+            self.status.set("Review the build files, then program the board or use a running board.")
+        self._invalidate_board()
+
+    def _select_link(self, _event=None):
+        if self.bundle.get() == CUSTOM_FILES:
+            required_elf = "patrm_eth.elf" if self.link.get() == "Ethernet" else "patrm_app.elf"
+            self.status.set(f"Custom files kept. Use the {required_elf} build for this connection.")
+            self._invalidate_board()
+        else:
+            # Default to the tested Ethernet release, or the OLED-enabled JTAG release.
+            self.bundle.set("Rev D" if self.link.get() == "Ethernet" else "Rev D with OLED")
+            self._select_bundle()
+
+    def _config(self):
+        link = LINKS[self.link.get()]
+        ip = str(ipaddress.IPv4Address(self.ip.get().strip())) if link == "eth" else ""
+        return link, ip
+
+    def _invalidate_board(self, *_):
+        self.board = None
+        self.board_status.set("Board idle")
+        self.board_badge.configure(bg=FIELD, fg=MUTED)
+        self._refresh()
+
+    def _invalidate_input(self, *_):
+        self.prepared = None
+        if self.original is not None:
+            self.single_views[0].show(self.original)
+            self.single_status.set("Click Prepare Input to apply the current image settings.")
+        self._invalidate_result()
+
+    def _invalidate_result(self, *_):
+        self.result = None
+        self.verified = False
+        if self.prepared is not None:
+            self.single_status.set(f"Prepared {self.prepared.width} x {self.prepared.height} | "
+                                   f"{len(self.prepared.pixels):,} bytes")
+        self.single_views[1].show(placeholder="Verify the output")
+        self.single_views[2].show(placeholder="Run a frame")
+        self._refresh()
+
+    def _refresh(self):
+        busy = self.future is not None
+        ethernet = self.link.get() == "Ethernet"
+        for widget, default in self.entries:
+            enabled = not busy and (widget is not self.ip_entry or ethernet)
+            widget.configure(state=default if enabled else "disabled")
+        enabled = {
+            "program": all(path.get().strip() for path in self.paths.values()),
+            "prepare": self.original is not None, "run": self.prepared is not None and self.board is not None,
+            "verify": self.result is not None, "save": self.verified,
+        }
+        for key, widget in self.controls.items():
+            active = not busy and enabled.get(key, True)
+            widget.configure(state="normal" if active else "disabled")
+
+    def _browse_build(self, key, suffix):
+        path = filedialog.askopenfilename(parent=self.root, title=f"Select {key}",
+                                          filetypes=[(suffix, f"*{suffix}"), ("All files", "*.*")])
+        if path:
+            self.paths[key].set(path)
+
+    def _submit(self, message, work, finished):
+        self.status.set(message)
+        self.finished = finished
+        self.future = self.worker.submit(work)
+        self._refresh()
+
+    def _program(self):
+        config = self._config()
+        paths = [Path(var.get()).expanduser().resolve() for var in self.paths.values()]
+        self._invalidate_board()
+        self._submit("Programming and starting the ARM application...",
+                     lambda: program_board(*config, *paths),
+                     lambda log: self._board_ready(config, log))
+
+    def _reuse(self):
+        config = self._config()
+        self._invalidate_board()
+        if config[0] == "eth":
+            self._submit("Checking the running Ethernet job service...", lambda: eth.wait_ready(config[1], timeout=25),
+                         lambda _: self._board_ready(config, "Connected to the Ethernet job service."))
+        else:
+            self._board_ready(config, "Using the app already launched on the board. The first JTAG job checks readiness.")
+
+    def _board_ready(self, config, log):
+        self.board = config
+        self.board_status.set(f"{self.link.get()} board selected")
+        self.board_badge.configure(bg=PASS_BG, fg=PASS_FG)
+        self.status.set("Board selected. Prepare an image, then run a frame.")
+        self._log(log)
+
+    def _browse_image(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Select an input image", filetypes=FILE_TYPES)
+        if path:
+            with Image.open(path) as source:
+                self.original = ImageOps.exif_transpose(source).convert("RGB")
+            self.image_path.set(Path(path).name)
+            self._invalidate_input()
+
+    def _prepare(self):
+        self._invalidate_result()
+        self.prepared = None
+        self.prepared = prepare_image(self.original, int(self.width.get()), int(self.height.get()),
+                                      MODES[self.mode.get()])
+        self.single_views[0].show(frame_image(self.prepared.pixels, self.prepared))
+        self._invalidate_result()
+        self.status.set("Input prepared. Click Run One Frame.")
+
+    def _run(self):
+        frame, config, transform = self.prepared, self.board, TRANSFORMS[self.transform.get()]
+        self._invalidate_result()
+        self.single_status.set("Waiting for the FPGA readback...")
+        self._submit("Sending the image and reading the FPGA result...",
+                     lambda: run_frame(frame, transform, *config), self._frame_ready)
+
+    def _frame_ready(self, result):
+        self.result = result
+        self._log(result.log)
+        self.single_views[2].show(frame_image(result.output, self.prepared))
+        self.single_status.set(f"FPGA readback received | {result.cycles:,} cycles")
+        self.status.set("Click Verify Output to reveal the reference and the comparison.")
+
+    def _verify(self):
+        frame, result = self.prepared, self.result
+        output = np.frombuffer(result.output, dtype=np.uint8)
+        expected = np.frombuffer(result.expected, dtype=np.uint8)
+        diff = int(np.count_nonzero(output != expected))
+        self.single_views[1].show(frame_image(result.expected, frame))
+        self.verified = True
+        verdict = "JOB PASS" if result.passed and diff == 0 else "JOB FAIL"
+        self.single_status.set(f"{verdict} | {diff:,} differing bytes | {result.cycles:,} FPGA cycles")
+        self.status.set("Output verified. Save a PNG or run another image." if verdict == "JOB PASS" else
+                        "The job failed one or more checks. See Operation Log for details.")
+        self._refresh()
+
+    def _save(self):
+        path = filedialog.asksaveasfilename(parent=self.root, title="Save FPGA output",
+                                            defaultextension=".png", filetypes=[("PNG image", "*.png")])
+        if path:
+            frame_image(self.result.output, self.prepared).save(path, format="PNG")
+            self.status.set(f"Saved {path}")
+
+    def _log(self, message):
+        self.log.configure(state="normal")
+        self.log.insert("end", message.rstrip() + "\n\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _error(self, error):
+        message = str(error).strip() or type(error).__name__
+        self._log(message)
+        lines = message.splitlines()
+        reason = next((line for line in reversed(lines) if "ERROR" in line), lines[-1])
+        self.status.set(reason[:185] + "  See Operation Log.")
+        self._refresh()
+
+    def report_callback_exception(self, _kind, error, _trace):
+        self._error(error)
+
+    def _tick(self):
+        if self.future is not None and self.future.done():
+            future, callback = self.future, self.finished
+            self.future = self.finished = None
+            try:
+                callback(future.result())
+            except Exception as error:
+                if self.single_status.get().startswith("Waiting for the FPGA"):
+                    self.single_status.set("No FPGA output received for this run.")
+                self._error(error)
+            self._refresh()
+        self.root.after(12, self._tick)
+
+    def _close(self):
+        if self.future is not None:
+            self.status.set("Wait for the active operation to finish before closing.")
+            return
+        self.worker.shutdown()
+        self.root.destroy()
+
+
+def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--board-worker":
+        run_job.RF.RUN_ROOT = Path(sys.argv[2])
+        return run_job.main(sys.argv[3:])
+    root = tk.Tk()
+    demo = Demo(root)
+    root.report_callback_exception = demo.report_callback_exception
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+

@@ -33,6 +33,10 @@
 #include "xil_printf.h"
 #include "xpseudo_asm.h"
 
+#ifdef PATRM_OLED
+#include "oled.h"
+#endif
+
 int eth_test_start(void);                    /* echo.c */
 
 #define REQ_BYTES  ((u32_t)(sizeof(patrm_eth_req_t) + sizeof(patrm_job_desc_t)))
@@ -269,6 +273,13 @@ int transfer_data(void)
 		}
 		build_response(PATRM_ETH_OK, &r, job_us);
 		send_more();
+#ifdef PATRM_OLED
+		/* Update after measuring the job and starting the response. Quiet video jobs skip the display transfer. */
+		if ((jc.hdr.flags & PATRM_ETH_FLAG_QUIET) == 0U) {
+			oled_job_status(jc.desc.mode, jc.desc.width, jc.desc.height,
+					r.rc == PATRM_RC_OK ? "DONE" : "ERROR", r.cycles);
+		}
+#endif
 	}
 	if (send_complete()) {
 		patrm_eth_rsp_t rsp;
@@ -374,6 +385,10 @@ int start_application(void)
 		return -1;
 	}
 	tcp_accept(pcb, job_accept);
+#ifdef PATRM_OLED
+	oled_init();
+	oled_status(init_rc == PATRM_RC_OK ? "PATRM READY" : "INIT ERROR", "", "");
+#endif
 	xil_printf("PATRM_ETH JOBS READY port %u\n\r", (unsigned int)PATRM_ETH_PORT);
 	return 0;
 }
