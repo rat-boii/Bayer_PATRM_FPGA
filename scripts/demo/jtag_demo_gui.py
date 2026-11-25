@@ -4,7 +4,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tkinter as tk
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +23,7 @@ from model.gen_images import rgb_to_rggb
 from model.gen_transforms import load as load_transforms
 from scripts.board import run_job
 from scripts.eth import eth_link as eth
-from scripts.eth.video_stream import preview_rgb
+from scripts.eth.video_stream import IMAGE_EXT, Streamer, preview_rgb, transform_list, verify_frame
 
 MODES = {"Grayscale": "gray", "Bayer A": "bayer_a"}
 LINKS = {"JTAG": "jtag", "Ethernet": "eth"}
@@ -64,10 +67,23 @@ class JobResult:
     log: str
 
 
-def prepare_image(image, width, height, mode):
+@dataclass(frozen=True)
+class PlaybackFrame:
+    number: int
+    source: Frame
+    output: bytes
+    cycles: int
+    fps: float
+
+
+def check_frame_size(width, height, mode):
     patrm.check_size(width, height, "gray" if mode == "gray" else "bayer")
     if max(width, height) > regs.MAX_SIZE:
         raise ValueError(f"Width and height must be at most {regs.MAX_SIZE}.")
+
+
+def prepare_image(image, width, height, mode):
+    check_frame_size(width, height, mode)
     resized = ImageOps.fit(image.convert("L" if mode == "gray" else "RGB"), (width, height))
     data = resized.tobytes() if mode == "gray" else rgb_to_rggb(np.asarray(resized)).tobytes()
     return Frame(data, width, height, mode)
@@ -135,6 +151,43 @@ def run_frame(frame, transform, link, ip):
         return JobResult(expected, output, result["cycles"], proc.returncode == 0, log)
 
 
+def play_frames(files, start, count, dimensions, mode, transform, board, pause, latest):
+    width, height = dimensions
+    link, ip = board
+    stream_mode = "gray" if mode == "gray" else "bayer"
+    times = deque(maxlen=12)
+    streamer = None
+    try:
+        if link == "eth" and not pause.is_set():
+            b = transform_list(transform, 1, width, height, mode=stream_mode)[0]
+            streamer = Streamer(width, height, ip=ip, mode=stream_mode)
+
+        for index in range(start, start + count):
+            if pause.is_set():
+                break
+            begin = time.perf_counter()
+            file = files[index]
+            with Image.open(file) as image:
+                frame = prepare_image(ImageOps.exif_transpose(image), width, height, mode)
+            if streamer is None:
+                result = run_frame(frame, transform, link, ip)
+                output, cycles = result.output, result.cycles
+                error = "" if result.passed else (result.log or "JOB FAIL")
+            else:
+                samples = np.frombuffer(frame.pixels, dtype=np.uint8).reshape(height, width)
+                pixels, result, _ = streamer.frame(samples, b)
+                output, cycles = pixels.tobytes(), result["cycles"]
+                _, differing = verify_frame(index, frame.pixels, width, height, b, output, stream_mode)
+                error = f"JOB FAIL: {differing:,} differing bytes" if differing else ""
+            times.append(time.perf_counter() - begin)
+            latest.append(PlaybackFrame(index + 1, frame, output, cycles, len(times) / sum(times)))
+            if error:
+                raise RuntimeError(f"Playback failed on {file.name}.\n{error}")
+    finally:
+        if streamer is not None:
+            streamer.close()
+
+
 class Preview(ttk.Frame):
     def __init__(self, parent, title):
         super().__init__(parent, style="Card.TFrame", padding=10)
@@ -173,6 +226,11 @@ class Demo:
         self.prepared = None
         self.result = None
         self.verified = False
+        self.playback_files = ()
+        self.playback_index = 0
+        self.playback_active = False
+        self.pause_playback = threading.Event()
+        self.latest_frame = deque(maxlen=1)
         self.controls = {}
         self.entries = []
         self.status = tk.StringVar(value="Select matching build files, or use a board already launched in Vitis.")
@@ -186,6 +244,12 @@ class Demo:
         self.mode = tk.StringVar(value="Grayscale")
         self.transform = tk.StringVar(value="Rotate 15 deg")
         self.width, self.height = tk.StringVar(value="128"), tk.StringVar(value="96")
+        self.playback_folder = tk.StringVar(value="No folder selected")
+        self.playback_status = tk.StringVar(value="Choose a folder of numbered JPG or PNG frames.")
+        self.playback_fps = tk.StringVar(value="Processing FPS: --")
+        self.playback_mode = tk.StringVar(value="Grayscale")
+        self.playback_transform = tk.StringVar(value="Rotate 15 deg")
+        self.playback_width, self.playback_height = tk.StringVar(value="128"), tk.StringVar(value="96")
         self._layout()
         self._select_bundle()
         for value in (self.mode, self.width, self.height):
@@ -194,6 +258,8 @@ class Demo:
         for value in (self.ip, *self.paths.values()):
             value.trace_add("write", self._invalidate_board)
         self.ip.trace_add("write", lambda *_: self._refresh())
+        for value in (self.playback_mode, self.playback_transform, self.playback_width, self.playback_height):
+            value.trace_add("write", self._reset_playback)
         self._refresh()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(12, self._tick)
@@ -252,6 +318,9 @@ class Demo:
         single = ttk.Frame(tabs, padding=10, style="Card.TFrame")
         tabs.add(single, text="Single Image")
         self._single_panel(single)
+        playback = ttk.Frame(tabs, padding=10, style="Card.TFrame")
+        tabs.add(playback, text="Playback")
+        self._playback_panel(playback)
         logs = ttk.Frame(tabs, padding=10)
         tabs.add(logs, text="Operation Log")
         log_scroll = ttk.Scrollbar(logs)
@@ -356,6 +425,36 @@ class Demo:
         for view, hint in zip(self.single_views, ("Browse for an image", "Verify the output", "Run a frame")):
             view.show(placeholder=hint)
 
+    def _playback_panel(self, parent):
+        row = ttk.Frame(parent, style="Card.TFrame")
+        row.pack(fill="x", pady=(0, 7))
+        self._button(row, "frames", "Browse Frame Folder...", self._browse_frames).pack(side="left", padx=(0, 8))
+        ttk.Label(row, textvariable=self.playback_folder, style="CardCaption.TLabel").pack(side="left")
+
+        settings = ttk.Frame(parent, style="Card.TFrame")
+        settings.pack(fill="x", pady=(0, 7))
+        ttk.Label(settings, text="Mode", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(settings, self.playback_mode, MODES, 12).pack(side="left", padx=(0, 12))
+        ttk.Label(settings, text="Frame size", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._entry(settings, self.playback_width, 6).pack(side="left")
+        ttk.Label(settings, text="x", style="CardCaption.TLabel").pack(side="left", padx=5)
+        self._entry(settings, self.playback_height, 6).pack(side="left", padx=(0, 12))
+        ttk.Label(settings, text="Transform", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(settings, self.playback_transform, TRANSFORMS, 17).pack(side="left")
+
+        actions = ttk.Frame(parent, style="Card.TFrame")
+        actions.pack(fill="x", pady=(0, 7))
+        self._button(actions, "play", "Play", lambda: self._play(False), True).pack(side="left", padx=(0, 7))
+        self._button(actions, "pause", "Pause", self._pause).pack(side="left", padx=(0, 7))
+        self._button(actions, "next", "Next Frame", lambda: self._play(True)).pack(side="left")
+        tk.Label(actions, textvariable=self.playback_fps, bg=FIELD, fg=ACCENT,
+                 padx=10, pady=6, font=("Segoe UI Semibold", 10)).pack(side="right")
+        ttk.Label(parent, textvariable=self.playback_status, style="CardCaption.TLabel").pack(
+            anchor="w", pady=(0, 7))
+        self.playback_views = self._previews(parent, ("Input Frame", "FPGA Output Frame"))
+        for view in self.playback_views:
+            view.show(placeholder="Waiting for a frame")
+
     def _previews(self, parent, labels):
         row = ttk.Frame(parent, style="Card.TFrame")
         row.pack(fill="both", expand=True)
@@ -430,9 +529,14 @@ class Demo:
             "program": all(path.get().strip() for path in self.paths.values()),
             "prepare": self.original is not None, "run": self.prepared is not None and self.board is not None,
             "verify": self.result is not None, "save": self.verified,
+            "play": self.board is not None and bool(self.playback_files),
+            "next": self.board is not None and self.playback_index < len(self.playback_files),
         }
         for key, widget in self.controls.items():
-            active = not busy and enabled.get(key, True)
+            if key == "pause":
+                active = self.playback_active and not self.pause_playback.is_set()
+            else:
+                active = not busy and enabled.get(key, True)
             widget.configure(state="normal" if active else "disabled")
 
     def _browse_build(self, key, suffix):
@@ -468,8 +572,11 @@ class Demo:
         self.board = config
         self.board_status.set(f"{self.link.get()} board selected")
         self.board_badge.configure(bg=PASS_BG, fg=PASS_FG)
-        self.status.set("Board selected. Prepare an image, then run a frame.")
+        self.status.set("Board selected. Run a single image or play a frame folder.")
+        if self.playback_files and self.playback_index == 0:
+            self.playback_status.set("Frames ready. Click Play or Next Frame.")
         self._log(log)
+        self._refresh()
 
     def _browse_image(self):
         path = filedialog.askopenfilename(parent=self.root, title="Select an input image", filetypes=FILE_TYPES)
@@ -522,6 +629,76 @@ class Demo:
             frame_image(self.result.output, self.prepared).save(path, format="PNG")
             self.status.set(f"Saved {path}")
 
+    def _browse_frames(self):
+        folder = filedialog.askdirectory(parent=self.root, title="Choose a folder of image frames")
+        if folder:
+            path = Path(folder)
+            files = tuple(sorted(
+                (file for file in path.iterdir() if file.is_file() and file.suffix.lower() in IMAGE_EXT),
+                key=lambda file: file.name.casefold()))
+            if not files:
+                raise ValueError("This folder contains no supported image frames.")
+            self.playback_files = files
+            self.playback_folder.set(f"{path.name} | {len(files):,} frames")
+            self._reset_playback()
+
+    def _reset_playback(self, *_):
+        self.playback_index = 0
+        self.playback_fps.set("Processing FPS: --")
+        if not self.playback_files:
+            hint = "Choose a folder of numbered JPG or PNG frames."
+        elif self.board is None:
+            hint = "Frames ready. Program the board or choose Use Running Board."
+        else:
+            hint = "Frames ready. Click Play or Next Frame."
+        self.playback_status.set(hint)
+        for view in self.playback_views:
+            view.show(placeholder="Waiting for a frame")
+        self._refresh()
+
+    def _play(self, single):
+        size = int(self.playback_width.get()), int(self.playback_height.get())
+        mode = MODES[self.playback_mode.get()]
+        check_frame_size(*size, mode)
+        transform = TRANSFORMS[self.playback_transform.get()]
+        if self.playback_index == len(self.playback_files):
+            self._reset_playback()
+        start = self.playback_index
+        count = 1 if single else len(self.playback_files) - start
+        board = self.board
+        link_label = self.link.get()
+        self.pause_playback.clear()
+        self.playback_active = True
+        self.playback_fps.set("Processing FPS: --")
+        self.playback_status.set(f"{link_label} | Processing frame {start + 1} of {len(self.playback_files)}...")
+        files = self.playback_files
+        self._submit(f"Running playback over {link_label}...",
+                     lambda: play_frames(files, start, count, size, mode, transform, board,
+                                         self.pause_playback, self.latest_frame),
+                     lambda _: self._playback_done(single))
+
+    def _pause(self):
+        self.pause_playback.set()
+        self.status.set("Pausing after the current frame.")
+        self._refresh()
+
+    def _show_playback(self, result):
+        self.playback_index = result.number
+        self.playback_views[0].show(frame_image(result.source.pixels, result.source))
+        self.playback_views[1].show(frame_image(result.output, result.source))
+        self.playback_fps.set(f"Processing FPS: {result.fps:.2f}")
+        self.playback_status.set(
+            f"{self.link.get()} | Frame {result.number} of {len(self.playback_files)} | {result.cycles:,} FPGA cycles")
+
+    def _playback_done(self, single):
+        if self.playback_index == len(self.playback_files):
+            status = "Playback complete."
+        elif single:
+            status = "Frame complete. Click Next Frame or Play to continue."
+        else:
+            status = "Playback paused."
+        self.status.set(status)
+
     def _log(self, message):
         self.log.configure(state="normal")
         self.log.insert("end", message.rstrip() + "\n\n")
@@ -540,13 +717,20 @@ class Demo:
         self._error(error)
 
     def _tick(self):
-        if self.future is not None and self.future.done():
+        done = self.future is not None and self.future.done()
+        if self.latest_frame:
+            self._show_playback(self.latest_frame.pop())
+        if done:
             future, callback = self.future, self.finished
+            was_playing = self.playback_active
             self.future = self.finished = None
+            self.playback_active = False
             try:
                 callback(future.result())
             except Exception as error:
-                if self.single_status.get().startswith("Waiting for the FPGA"):
+                if was_playing:
+                    self.playback_status.set("Playback failed. See Operation Log.")
+                elif self.single_status.get().startswith("Waiting for the FPGA"):
                     self.single_status.set("No FPGA output received for this run.")
                 self._error(error)
             self._refresh()
@@ -554,7 +738,10 @@ class Demo:
 
     def _close(self):
         if self.future is not None:
-            self.status.set("Wait for the active operation to finish before closing.")
+            if self.playback_active:
+                self._pause()
+            else:
+                self.status.set("Wait for the active operation to finish before closing.")
             return
         self.worker.shutdown()
         self.root.destroy()
