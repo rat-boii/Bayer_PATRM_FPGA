@@ -1,4 +1,5 @@
 """PATRM Rev D presentation app. Run with python scripts/demo/jtag_demo_gui.py."""
+import csv
 import ipaddress
 import re
 import subprocess
@@ -10,6 +11,7 @@ import tkinter as tk
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, ttk
 
@@ -36,6 +38,7 @@ TRANSFORMS = {
 BUNDLES = {"Rev D": "rev_d", "Rev D with OLED": "rev_d_oled"}
 CUSTOM_FILES = "Custom Files"
 ARTIFACTS = ROOT / "results" / "hw" / "bayer_a"
+PLAYBACK_LOG = ROOT / "build" / "playback_fps.csv"
 FILE_TYPES = [("Images", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
 BACKGROUND = "#eef3f6"
 LINE = "#ccd8df"
@@ -155,6 +158,8 @@ def play_frames(files, start, count, dimensions, mode, transform, board, pause, 
     link, ip = board
     stream_mode = "gray" if mode == "gray" else "bayer"
     times = deque(maxlen=12)
+    matched = 0
+    elapsed = 0.0
     streamer = None
     try:
         if link == "eth" and not pause.is_set():
@@ -178,10 +183,14 @@ def play_frames(files, start, count, dimensions, mode, transform, board, pause, 
                 output, cycles = pixels.tobytes(), result["cycles"]
                 _, differing = verify_frame(index, frame.pixels, width, height, b, output, stream_mode)
                 error = f"JOB FAIL: {differing:,} differing bytes" if differing else ""
-            times.append(time.perf_counter() - begin)
+            frame_seconds = time.perf_counter() - begin
+            times.append(frame_seconds)
             latest.append(PlaybackFrame(index + 1, frame, output, cycles, len(times) / sum(times)))
             if error:
                 raise RuntimeError(f"Playback failed on {file.name}.\n{error}")
+            matched += 1
+            elapsed += frame_seconds
+        return matched, elapsed
     finally:
         if streamer is not None:
             streamer.close()
@@ -674,7 +683,8 @@ class Demo:
         self._submit(f"Running playback over {link_label}...",
                      lambda: play_frames(files, start, count, size, mode, transform, board,
                                          self.pause_playback, self.latest_frame),
-                     lambda _: self._playback_done(single))
+                     lambda summary: self._playback_done(single, summary, files[start].parent,
+                                                         link_label, mode, size, transform, count))
 
     def _pause(self):
         self.pause_playback.set()
@@ -689,13 +699,37 @@ class Demo:
         self.playback_status.set(
             f"{self.link.get()} | Frame {result.number} of {len(self.playback_files)} | {result.cycles:,} FPGA cycles")
 
-    def _playback_done(self, single):
+    def _playback_done(self, single, summary, folder, link, mode, size, transform, requested):
         if self.playback_index == len(self.playback_files):
             status = "Playback complete."
         elif single:
             status = "Frame complete. Click Next Frame or Play to continue."
         else:
             status = "Playback paused."
+        matched, elapsed = summary
+        if not single and matched:
+            fps = matched / elapsed
+            run_status = "Complete" if matched == requested else "Paused"
+            columns = ("timestamp", "connection", "mode", "width", "height", "transform",
+                       "folder", "requested_frames", "matched_frames", "processing_seconds",
+                       "average_fps", "status")
+            row = (datetime.now().astimezone().isoformat(timespec="seconds"), link, mode, *size, transform,
+                   str(folder), requested, matched, f"{elapsed:.6f}", f"{fps:.2f}", run_status)
+            self.playback_fps.set(f"Average Processing FPS: {fps:.2f}")
+            message = (f"{link} | {mode} | {size[0]} x {size[1]} | {transform} | "
+                       f"{matched}/{requested} frames matched | {fps:.2f} average FPS")
+            try:
+                PLAYBACK_LOG.parent.mkdir(parents=True, exist_ok=True)
+                with PLAYBACK_LOG.open("a", encoding="utf-8", newline="") as stream:
+                    writer = csv.writer(stream)
+                    if stream.tell() == 0:
+                        writer.writerow(columns)
+                    writer.writerow(row)
+            except OSError as error:
+                self._log(f"{message}\nCould not save {PLAYBACK_LOG}: {error}")
+                self.status.set(f"{status} FPS available in Operation Log.")
+                return
+            self._log(f"{message}\nSaved to {PLAYBACK_LOG}")
         self.status.set(status)
 
     def _log(self, message):
