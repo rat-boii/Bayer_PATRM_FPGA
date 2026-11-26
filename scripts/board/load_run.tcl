@@ -1,6 +1,6 @@
 # Program the bitstream, initialise the PS and DDR, download an ELF and run it, over USB-JTAG (steps 0.2 and 4.1).
 #
-#   xsdb scripts/board/load_run.tcl [--dry-run] [--bit <file>] [--init <ps7_init.tcl>] [--elf <file>] [--no-run]
+#   xsdb scripts/board/load_run.tcl [--dry-run] [--bit <file>] [--init <ps7_init.tcl>] [--elf <file>] [--no-run] [--check-mdio]
 #
 # Defaults: results/hw/patrm_gray.bit, results/hw/ps7_init.tcl, results/hw/bringup.elf. With --no-run the ELF is loaded
 # and core 0 stays halted. --dry-run checks the files and prints every step without touching the board.
@@ -13,16 +13,18 @@ set bit  [file join $hw patrm_gray.bit]
 set init [file join $hw ps7_init.tcl]
 set elf  [file join $hw bringup.elf]
 set run  1
+set check_mdio 0
 set i 0
 while {$i < [llength $::argv]} {
     set a [lindex $::argv $i]
     switch -- $a {
         --dry-run { set board::dry 1 }
         --no-run  { set run 0 }
+        --check-mdio { set check_mdio 1 }
         --bit     { set bit  [file normalize [lindex $::argv [incr i]]] }
         --init    { set init [file normalize [lindex $::argv [incr i]]] }
         --elf     { set elf  [file normalize [lindex $::argv [incr i]]] }
-        default   { board::fail "unknown argument $a (use --dry-run --bit --init --elf --no-run)" }
+        default   { board::fail "unknown argument $a (use --dry-run --bit --init --elf --no-run --check-mdio)" }
     }
     incr i
 }
@@ -46,6 +48,19 @@ if {[catch {
     board::step [list source $init]
     board::step {ps7_init}
     board::step {ps7_post_config}
+    # The Rev D Ethernet build routes MDIO to MIO 52/53. Check it before starting the ARM in this session.
+    if {$check_mdio} {
+        if {$board::dry} {
+            puts "WOULD RUN: check MDIO on MIO 52/53"
+        } else {
+            set m52 [lindex [mrd -force -value 0xF80007D0] 0]
+            set m53 [lindex [mrd -force -value 0xF80007D4] 0]
+            puts [format "load_run: MDIO MIO52=0x%08X MIO53=0x%08X" $m52 $m53]
+            if {($m52 & 0x3FFF) != 0x280 || ($m53 & 0x3FFF) != 0x280} {
+                error "MIO 52/53 are not configured for Ethernet MDIO"
+            }
+        }
+    }
     # PS silicon version
     if {$board::dry} {
         puts "WOULD RUN: mrd -force -value 0xF8007080 (print PS_VERSION)"

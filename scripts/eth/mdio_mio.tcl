@@ -31,8 +31,15 @@ puts [format "[expr {$check ? {check: } : {after: }}] MIO_PIN_52 0x%08X MIO_PIN_
 if {($p52 & 0x3FFF) != 0x280 || ($p53 & 0x3FFF) != 0x280} { puts "BOARD ERROR: MIO 52/53 not MDIO (0x280)"; exit 1 }
 if {$con} {
     targets -set -nocase -filter {name =~ "*A9*#0"}
-    con
-    puts "mdio_mio: core 0 started"
+    # XSDB can report this after reconnecting to a core it has already resumed.
+    if {[catch {con} message options]} {
+        if {[string trim $message] ne "Already running"} {
+            return -options $options $message
+        }
+        puts "mdio_mio: core 0 already running"
+    } else {
+        puts "mdio_mio: core 0 started"
+    }
 }
 disconnect
 puts "mdio_mio: DONE"

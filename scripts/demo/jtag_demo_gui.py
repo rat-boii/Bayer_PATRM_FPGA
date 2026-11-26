@@ -102,16 +102,15 @@ def program_board(link, ip, bit, init, elf):
             raise ValueError(f"Select an existing {suffix} file: {path}")
     args = ["--bit", bit, "--init", init, "--elf", elf]
     if link == "eth":
-        args.append("--no-run")
+        args.append("--check-mdio")
     log = eth.run_xsdb(ROOT / "scripts/board/load_run.tcl", args)
     if "load_run: DONE" not in log.splitlines():
         raise RuntimeError(log or "XSDB did not confirm that the FPGA and ELF were loaded.")
     if link == "eth":
-        mdio_log = eth.run_xsdb(ROOT / "scripts/eth/mdio_mio.tcl", ["--check", "--con"])
-        log += "\n" + mdio_log
-        if "mdio_mio: DONE" not in mdio_log.splitlines():
-            raise RuntimeError(log)
-        wait = eth.wait_ready(ip)
+        try:
+            wait = eth.wait_ready(ip)
+        except eth.LinkError as error:
+            raise RuntimeError(f"{log.rstrip()}\n{error}") from error
         log += f"\nEthernet job service ready at {ip} after {wait:.1f} s.\n"
     return log
 
