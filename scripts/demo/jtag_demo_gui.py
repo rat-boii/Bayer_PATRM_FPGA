@@ -1,4 +1,4 @@
-"""PATRM Rev D presentation app. Run with python scripts/demo/jtag_demo_gui.py."""
+"""PATRM ZedBoard presentation app. Run with python scripts/demo/jtag_demo_gui.py."""
 import csv
 import ipaddress
 import re
@@ -36,12 +36,12 @@ TRANSFORMS = {
     for t in load_transforms()
 }
 BUNDLES = {
-    "JTAG": {"Rev D": "rev_d", "Rev D with OLED": "rev_d_oled"},
-    "Ethernet": {"Rev D": "rev_d", "Ethernet with OLED": "rev_d_eth_oled"},
+    "JTAG": {"Standard (no OLED)": "rev_d", "JTAG with OLED": "rev_d_oled"},
+    "Ethernet": {"Standard (no OLED)": "rev_d", "Ethernet with OLED": "rev_d_eth_oled"},
 }
 CUSTOM_FILES = "Custom Files"
 ARTIFACTS = ROOT / "results" / "hw" / "bayer_a"
-PLAYBACK_LOG = ROOT / "build" / "playback_fps.csv"
+PLAYBACK_LOG = ROOT / "build" / "playback_prepared_fps.csv"
 FILE_TYPES = [("Images", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
 BACKGROUND = "#eef3f6"
 LINE = "#ccd8df"
@@ -156,7 +156,34 @@ def run_frame(frame, transform, link, ip):
         return JobResult(expected, output, result["cycles"], proc.returncode == 0, log)
 
 
-def play_frames(files, start, count, dimensions, mode, transform, board, pause, latest):
+def prepare_folder(files, dimensions, mode, pause, progress):
+    scratch = ROOT / "build"
+    scratch.mkdir(exist_ok=True)
+    begin = time.perf_counter()
+    # Store packed raw frames on disk so large folders do not fill RAM.
+    data = tempfile.TemporaryFile(mode="w+b", dir=scratch)
+    try:
+        for number, file in enumerate(files, 1):
+            if pause.is_set():
+                break
+            try:
+                with Image.open(file) as image:
+                    frame = prepare_image(ImageOps.exif_transpose(image), *dimensions, mode)
+                data.write(frame.pixels)
+            except (OSError, ValueError) as error:
+                raise RuntimeError(f"Could not prepare {file.name}: {error}") from error
+            progress.append(number)
+        if not pause.is_set():
+            data.flush()
+            return data, time.perf_counter() - begin
+    except BaseException:
+        data.close()
+        raise
+    data.close()
+    return None
+
+
+def play_frames(files, data, start, count, dimensions, mode, transform, board, pause, latest):
     width, height = dimensions
     link, ip = board
     stream_mode = "gray" if mode == "gray" else "bayer"
@@ -164,6 +191,8 @@ def play_frames(files, start, count, dimensions, mode, transform, board, pause, 
     matched = 0
     elapsed = 0.0
     streamer = None
+    frame_bytes = width * height
+    data.seek(start * frame_bytes)
     try:
         if link == "eth" and not pause.is_set():
             b = transform_list(transform, 1, width, height, mode=stream_mode)[0]
@@ -174,8 +203,10 @@ def play_frames(files, start, count, dimensions, mode, transform, board, pause, 
                 break
             begin = time.perf_counter()
             file = files[index]
-            with Image.open(file) as image:
-                frame = prepare_image(ImageOps.exif_transpose(image), width, height, mode)
+            pixels = data.read(frame_bytes)
+            if len(pixels) != frame_bytes:
+                raise RuntimeError(f"Prepared data is incomplete for {file.name}. Prepare the folder again.")
+            frame = Frame(pixels, width, height, mode)
             if streamer is None:
                 result = run_frame(frame, transform, link, ip)
                 output, cycles = result.output, result.cycles
@@ -240,6 +271,9 @@ class Demo:
         self.playback_files = ()
         self.playback_index = 0
         self.playback_active = False
+        self.playback_preparing = False
+        self.prepared_playback = None
+        self.preparation_progress = deque(maxlen=1)
         self.pause_playback = threading.Event()
         self.latest_frame = deque(maxlen=1)
         self.controls = {}
@@ -248,7 +282,7 @@ class Demo:
         self.board_status = tk.StringVar(value="Board idle")
         self.single_status = tk.StringVar(value="Choose an image to begin.")
         self.link = tk.StringVar(value="JTAG")
-        self.bundle = tk.StringVar(value="Rev D with OLED")
+        self.bundle = tk.StringVar(value="JTAG with OLED")
         self.ip = tk.StringVar(value=eth.BOARD_IP)
         self.paths = {key: tk.StringVar() for key in ("Bitstream", "PS initialization", "ARM ELF")}
         self.image_path = tk.StringVar(value="No image selected")
@@ -257,7 +291,7 @@ class Demo:
         self.width, self.height = tk.StringVar(value="128"), tk.StringVar(value="96")
         self.playback_folder = tk.StringVar(value="No folder selected")
         self.playback_status = tk.StringVar(value="Choose a folder of numbered JPG or PNG frames.")
-        self.playback_fps = tk.StringVar(value="Processing FPS: --")
+        self.playback_fps = tk.StringVar(value="Playback FPS: --")
         self.playback_mode = tk.StringVar(value="Grayscale")
         self.playback_transform = tk.StringVar(value="Rotate 15 deg")
         self.playback_width, self.playback_height = tk.StringVar(value="128"), tk.StringVar(value="96")
@@ -269,14 +303,15 @@ class Demo:
         for value in (self.ip, *self.paths.values()):
             value.trace_add("write", self._invalidate_board)
         self.ip.trace_add("write", lambda *_: self._refresh())
-        for value in (self.playback_mode, self.playback_transform, self.playback_width, self.playback_height):
-            value.trace_add("write", self._reset_playback)
+        for value in (self.playback_mode, self.playback_width, self.playback_height):
+            value.trace_add("write", self._invalidate_playback_inputs)
+        self.playback_transform.trace_add("write", self._reset_playback)
         self._refresh()
         self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.after(12, self._tick)
 
     def _layout(self):
-        self.root.title("PATRM | ZedBoard Rev D Demo")
+        self.root.title("PATRM | ZedBoard Demo")
         width = min(1120, self.root.winfo_screenwidth() - 48)
         height = min(790, self.root.winfo_screenheight() - 88)
         self.root.geometry(f"{width}x{height}")
@@ -319,7 +354,7 @@ class Demo:
         header.pack(fill="x")
         tk.Label(header, text="PATRM Board Demo", bg=INK, fg=WHITE,
                  font=("Segoe UI Semibold", 19)).pack(side="left")
-        tk.Label(header, text="ZedBoard Rev D", bg=INK, fg="#bdd5df",
+        tk.Label(header, text="ZedBoard", bg=INK, fg="#bdd5df",
                  font=("Segoe UI", 10)).pack(side="right")
         body = ttk.Frame(self.root, padding=(14, 10))
         body.pack(fill="both", expand=True)
@@ -457,6 +492,8 @@ class Demo:
 
         actions = ttk.Frame(parent, style="Card.TFrame")
         actions.pack(fill="x", pady=(0, 7))
+        self._button(actions, "prepare_folder", "Prepare Folder", self._prepare_playback).pack(
+            side="left", padx=(0, 7))
         self._button(actions, "play", "Play", lambda: self._play(False), True).pack(side="left", padx=(0, 7))
         self._button(actions, "pause", "Pause", self._pause).pack(side="left", padx=(0, 7))
         self._button(actions, "next", "Next Frame", lambda: self._play(True)).pack(side="left")
@@ -502,7 +539,7 @@ class Demo:
             self._invalidate_board()
         else:
             # Default to the tested Ethernet release, or the OLED-enabled JTAG release.
-            self.bundle.set("Rev D" if self.link.get() == "Ethernet" else "Rev D with OLED")
+            self.bundle.set("Standard (no OLED)" if self.link.get() == "Ethernet" else "JTAG with OLED")
             self._select_bundle()
 
     def _config(self):
@@ -543,12 +580,13 @@ class Demo:
             "program": all(path.get().strip() for path in self.paths.values()),
             "prepare": self.original is not None, "run": self.prepared is not None and self.board is not None,
             "verify": self.result is not None, "save": self.verified,
+            "prepare_folder": bool(self.playback_files),
             "play": self.board is not None and bool(self.playback_files),
             "next": self.board is not None and self.playback_index < len(self.playback_files),
         }
         for key, widget in self.controls.items():
             if key == "pause":
-                active = self.playback_active and not self.pause_playback.is_set()
+                active = (self.playback_active or self.playback_preparing) and not self.pause_playback.is_set()
             else:
                 active = not busy and enabled.get(key, True)
             widget.configure(state="normal" if active else "disabled")
@@ -588,7 +626,7 @@ class Demo:
         self.board_badge.configure(bg=PASS_BG, fg=PASS_FG)
         self.status.set("Board selected. Run a single image or play a frame folder.")
         if self.playback_files and self.playback_index == 0:
-            self.playback_status.set("Frames ready. Click Play or Next Frame.")
+            self._reset_playback()
         self._log(log)
         self._refresh()
 
@@ -654,26 +692,66 @@ class Demo:
                 raise ValueError("This folder contains no supported image frames.")
             self.playback_files = files
             self.playback_folder.set(f"{path.name} | {len(files):,} frames")
-            self._reset_playback()
+            self._invalidate_playback_inputs()
+
+    def _invalidate_playback_inputs(self, *_):
+        if self.prepared_playback is not None:
+            self.prepared_playback.close()
+            self.prepared_playback = None
+        self._reset_playback()
 
     def _reset_playback(self, *_):
         self.playback_index = 0
-        self.playback_fps.set("Processing FPS: --")
+        self.playback_fps.set("Playback FPS: --")
         if not self.playback_files:
             hint = "Choose a folder of numbered JPG or PNG frames."
+        elif self.prepared_playback is None:
+            hint = "Choose Prepare Folder, or let Play prepare the folder first."
         elif self.board is None:
-            hint = "Frames ready. Program the board or choose Use Running Board."
+            hint = "Folder prepared. Program the board or choose Use Running Board."
         else:
-            hint = "Frames ready. Click Play or Next Frame."
+            hint = "Folder prepared. Click Play or Next Frame."
         self.playback_status.set(hint)
         for view in self.playback_views:
             view.show(placeholder="Waiting for a frame")
         self._refresh()
 
-    def _play(self, single):
+    def _prepare_playback(self, after=None):
         size = int(self.playback_width.get()), int(self.playback_height.get())
         mode = MODES[self.playback_mode.get()]
         check_frame_size(*size, mode)
+        self._invalidate_playback_inputs()
+        self.pause_playback.clear()
+        self.preparation_progress.clear()
+        self.playback_preparing = True
+        files = self.playback_files
+        self.playback_status.set(f"Preparing 0 of {len(files):,} frames...")
+        self._submit("Preparing the playback folder...",
+                     lambda: prepare_folder(files, size, mode, self.pause_playback, self.preparation_progress),
+                     lambda result: self._playback_prepared(result, after))
+
+    def _playback_prepared(self, result, after):
+        if result is None or self.pause_playback.is_set():
+            if result is not None:
+                result[0].close()
+            self.playback_status.set("Preparation canceled. Choose Prepare Folder or Play to start again.")
+            self.status.set("Playback preparation canceled.")
+            return
+        self.prepared_playback, seconds = result
+        count = len(self.playback_files)
+        message = f"Prepared {count:,} frames in {seconds:.2f} s."
+        self.playback_status.set(f"{message} Select a board to play." if self.board is None else message)
+        self.status.set(message)
+        self._log(f"{self.playback_files[0].parent} | {message}")
+        if after is not None:
+            after()
+
+    def _play(self, single):
+        if self.prepared_playback is None:
+            self._prepare_playback(lambda: self._play(single))
+            return
+        size = int(self.playback_width.get()), int(self.playback_height.get())
+        mode = MODES[self.playback_mode.get()]
         transform = TRANSFORMS[self.playback_transform.get()]
         if self.playback_index == len(self.playback_files):
             self._reset_playback()
@@ -683,25 +761,26 @@ class Demo:
         link_label = self.link.get()
         self.pause_playback.clear()
         self.playback_active = True
-        self.playback_fps.set("Processing FPS: --")
+        self.playback_fps.set("Playback FPS: --")
         self.playback_status.set(f"{link_label} | Processing frame {start + 1} of {len(self.playback_files)}...")
-        files = self.playback_files
+        files, data = self.playback_files, self.prepared_playback
         self._submit(f"Running playback over {link_label}...",
-                     lambda: play_frames(files, start, count, size, mode, transform, board,
+                     lambda: play_frames(files, data, start, count, size, mode, transform, board,
                                          self.pause_playback, self.latest_frame),
                      lambda summary: self._playback_done(single, summary, files[start].parent,
                                                          link_label, mode, size, transform, count))
 
     def _pause(self):
         self.pause_playback.set()
-        self.status.set("Pausing after the current frame.")
+        self.status.set("Canceling folder preparation." if self.playback_preparing
+                        else "Pausing after the current frame.")
         self._refresh()
 
     def _show_playback(self, result):
         self.playback_index = result.number
         self.playback_views[0].show(frame_image(result.source.pixels, result.source))
         self.playback_views[1].show(frame_image(result.output, result.source))
-        self.playback_fps.set(f"Processing FPS: {result.fps:.2f}")
+        self.playback_fps.set(f"Playback FPS: {result.fps:.2f}")
         self.playback_status.set(
             f"{self.link.get()} | Frame {result.number} of {len(self.playback_files)} | {result.cycles:,} FPGA cycles")
 
@@ -712,6 +791,7 @@ class Demo:
             status = "Frame complete. Click Next Frame or Play to continue."
         else:
             status = "Playback paused."
+        self.playback_status.set(status)
         matched, elapsed = summary
         if not single and matched:
             fps = matched / elapsed
@@ -721,7 +801,7 @@ class Demo:
                        "average_fps", "status")
             row = (datetime.now().astimezone().isoformat(timespec="seconds"), link, mode, *size, transform,
                    str(folder), requested, matched, f"{elapsed:.6f}", f"{fps:.2f}", run_status)
-            self.playback_fps.set(f"Average Processing FPS: {fps:.2f}")
+            self.playback_fps.set(f"Average Playback FPS: {fps:.2f}")
             message = (f"{link} | {mode} | {size[0]} x {size[1]} | {transform} | "
                        f"{matched}/{requested} frames matched | {fps:.2f} average FPS")
             try:
@@ -759,15 +839,22 @@ class Demo:
         done = self.future is not None and self.future.done()
         if self.latest_frame:
             self._show_playback(self.latest_frame.pop())
+        if self.preparation_progress:
+            completed = self.preparation_progress.pop()
+            self.playback_status.set(f"Preparing {completed:,} of {len(self.playback_files):,} frames...")
         if done:
             future, callback = self.future, self.finished
             was_playing = self.playback_active
+            was_preparing = self.playback_preparing
             self.future = self.finished = None
-            self.playback_active = False
+            self.playback_active = self.playback_preparing = False
+            self.preparation_progress.clear()
             try:
                 callback(future.result())
             except Exception as error:
-                if was_playing:
+                if was_preparing:
+                    self.playback_status.set("Folder preparation failed. See Operation Log.")
+                elif was_playing:
                     self.playback_status.set("Playback failed. See Operation Log.")
                 elif self.single_status.get().startswith("Waiting for the FPGA"):
                     self.single_status.set("No FPGA output received for this run.")
@@ -777,11 +864,13 @@ class Demo:
 
     def _close(self):
         if self.future is not None:
-            if self.playback_active:
+            if self.playback_active or self.playback_preparing:
                 self._pause()
             else:
                 self.status.set("Wait for the active operation to finish before closing.")
             return
+        if self.prepared_playback is not None:
+            self.prepared_playback.close()
         self.worker.shutdown()
         self.root.destroy()
 
