@@ -35,7 +35,10 @@ TRANSFORMS = {
     "Identity" if t["name"] == "identity" else t["name"]: t["name"]
     for t in load_transforms()
 }
-BUNDLES = {"Rev D": "rev_d", "Rev D with OLED": "rev_d_oled"}
+BUNDLES = {
+    "JTAG": {"Rev D": "rev_d", "Rev D with OLED": "rev_d_oled"},
+    "Ethernet": {"Rev D": "rev_d", "Ethernet with OLED": "rev_d_eth_oled"},
+}
 CUSTOM_FILES = "Custom Files"
 ARTIFACTS = ROOT / "results" / "hw" / "bayer_a"
 PLAYBACK_LOG = ROOT / "build" / "playback_fps.csv"
@@ -388,7 +391,9 @@ class Demo:
         self.ip_entry = self._entry(row, self.ip, 16)
         self.ip_entry.pack(side="left", padx=(0, 14))
         ttk.Label(row, text="Build preset", style="Card.TLabel").pack(side="left", padx=(0, 5))
-        self._combo(row, self.bundle, (*BUNDLES, CUSTOM_FILES), 20, self._select_bundle).pack(side="left")
+        self.bundle_combo = self._combo(
+            row, self.bundle, (*BUNDLES[self.link.get()], CUSTOM_FILES), 20, self._select_bundle)
+        self.bundle_combo.pack(side="left")
         for number, (key, suffix) in enumerate(
                 (("Bitstream", ".bit"), ("PS initialization", ".tcl"), ("ARM ELF", ".elf")), 2):
             ttk.Label(box, text=key, style="Card.TLabel").grid(row=number, column=0, sticky="w", padx=(0, 8))
@@ -482,7 +487,7 @@ class Demo:
                 path.set("")
             self.status.set("Browse for the bitstream, PS initialization script, and matching ARM ELF.")
         else:
-            folder = ARTIFACTS / BUNDLES[preset]
+            folder = ARTIFACTS / BUNDLES[self.link.get()][preset]
             executable = "patrm_eth.elf" if self.link.get() == "Ethernet" else "patrm_app.elf"
             for key, filename in zip(self.paths, ("patrm_bayer_a.bit", "ps7_init.tcl", executable)):
                 self.paths[key].set(str(folder / filename))
@@ -490,6 +495,7 @@ class Demo:
         self._invalidate_board()
 
     def _select_link(self, _event=None):
+        self.bundle_combo.configure(values=(*BUNDLES[self.link.get()], CUSTOM_FILES))
         if self.bundle.get() == CUSTOM_FILES:
             required_elf = "patrm_eth.elf" if self.link.get() == "Ethernet" else "patrm_app.elf"
             self.status.set(f"Custom files kept. Use the {required_elf} build for this connection.")
