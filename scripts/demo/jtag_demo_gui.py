@@ -29,6 +29,7 @@ from scripts.eth.video_stream import IMAGE_EXT, Streamer, preview_rgb, transform
 
 MODES = {"Grayscale": "gray", "Bayer A": "bayer_a"}
 LINKS = {"JTAG": "jtag", "Ethernet": "eth"}
+ENGINES = ("FPGA", "ARM")
 TRANSFORMS = {
     "Rotate 15 deg" if t["name"] == "rot15" else
     "Rotate 37 deg" if t["name"] == "rot37" else
@@ -41,7 +42,7 @@ BUNDLES = {
 }
 CUSTOM_FILES = "Custom Files"
 ARTIFACTS = ROOT / "results" / "hw" / "bayer_a"
-PLAYBACK_LOG = ROOT / "build" / "playback_prepared_fps.csv"
+PLAYBACK_LOG = ROOT / "build" / "playback_fpga_fps.csv"
 FILE_TYPES = [("Images", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")]
 BACKGROUND = "#eef3f6"
 LINE = "#ccd8df"
@@ -65,10 +66,16 @@ class Frame:
 
 
 @dataclass(frozen=True)
+class EngineTiming:
+    cycles: int
+    seconds: float
+
+
+@dataclass(frozen=True)
 class JobResult:
     expected: bytes
     output: bytes
-    cycles: int
+    timing: EngineTiming | None
     passed: bool
     log: str
 
@@ -80,6 +87,29 @@ class PlaybackFrame:
     output: bytes
     cycles: int
     fps: float
+
+
+def cycle_label(engine, cycles):
+    estimate = "~" if engine == "ARM" else ""
+    return f"{estimate}{cycles:,} {engine} cycles"
+
+
+def engine_timing(engine, result):
+    if engine == "FPGA":
+        cycles = result["cycles"]
+        if cycles <= 0:
+            raise RuntimeError("The job returned no valid FPGA cycle count.")
+        return EngineTiming(cycles, cycles / run_job.RF.PL_CLOCK_HZ)
+
+    if not result["flags"] & run_job.J.JOB_FLAG_SW or any(
+            result[k] for k in ("status", "cycles", "bytes_rd", "bytes_wr")):
+        raise RuntimeError("The board did not run the ARM baseline. Load a PATRM ELF with ARM support.")
+    ns, timer_hz = result["engine_ns_avg"], result["timer_hz"]
+    if not 0 < ns < 0xFFFFFFFF or timer_hz <= 0:
+        raise RuntimeError("The job returned no valid ARM transform time.")
+    seconds = ns / 1e9
+    # The Zynq-7000 Cortex-A9 global timer runs at half the CPU clock (UG585).
+    return EngineTiming(round(seconds * 2 * timer_hz), seconds)
 
 
 def check_frame_size(width, height, mode):
@@ -121,7 +151,7 @@ def program_board(link, ip, bit, init, elf):
     return log
 
 
-def run_frame(frame, transform, link, ip):
+def run_frame(frame, transform, link, ip, engine="FPGA"):
     # Reuse the CLI in a child process with its own output directory. A failed
     # run cannot pick up a prior output, and no demo images are left in the repo.
     # The Windows XSDB launcher uses delayed expansion, which strips ! from
@@ -135,6 +165,9 @@ def run_frame(frame, transform, link, ip):
         args = [sys.executable, str(Path(__file__).resolve()), "--board-worker", str(folder),
                 str(raw), transform, str(frame.width), str(frame.height),
                 "--rev", "d", "--mode", frame.mode, "--link", link]
+        software = engine == "ARM"
+        if software:
+            args.append("--sw")
         if link == "eth":
             args += ["--ip", ip]
         proc = subprocess.run(args, cwd=ROOT, capture_output=True, text=True,
@@ -146,14 +179,16 @@ def run_frame(frame, transform, link, ip):
         if not ((proc.returncode == 0 and outcome == "JOB PASS") or
                 (proc.returncode == 1 and outcome.startswith("JOB FAIL:"))):
             raise RuntimeError(log.strip() or f"Board runner exited with code {proc.returncode}.")
-        prefix = run_job.run_prefix(False, link, frame.mode)
+        prefix = run_job.run_prefix(software, link, frame.mode)
         output_dir = folder / f"{prefix}_input_{transform}_{frame.width}x{frame.height}"
         expected = (output_dir / "expected.raw").read_bytes()
         output = (output_dir / "output.raw").read_bytes()
         if len(expected) != len(frame.pixels) or len(output) != len(frame.pixels):
             raise RuntimeError("Readback or reference has the wrong size.")
         result = run_job.J.decode_result((output_dir / "result.bin").read_bytes())
-        return JobResult(expected, output, result["cycles"], proc.returncode == 0, log)
+        passed = proc.returncode == 0
+        timing = engine_timing(engine, result) if passed else None
+        return JobResult(expected, output, timing, passed, log)
 
 
 def prepare_folder(files, dimensions, mode, pause, progress):
@@ -183,48 +218,50 @@ def prepare_folder(files, dimensions, mode, pause, progress):
     return None
 
 
-def play_frames(files, data, start, count, dimensions, mode, transform, board, pause, latest):
+def play_frames(files, data, start, count, dimensions, mode, transform, board, pause, latest, engine="FPGA"):
     width, height = dimensions
     link, ip = board
     stream_mode = "gray" if mode == "gray" else "bayer"
-    times = deque(maxlen=12)
+    recent_seconds = deque(maxlen=12)
     matched = 0
-    elapsed = 0.0
+    total_cycles = 0
+    total_seconds = 0.0
     streamer = None
     frame_bytes = width * height
     data.seek(start * frame_bytes)
     try:
         if link == "eth" and not pause.is_set():
             b = transform_list(transform, 1, width, height, mode=stream_mode)[0]
-            streamer = Streamer(width, height, ip=ip, mode=stream_mode)
+            streamer = Streamer(width, height, engine=engine.lower(), ip=ip, mode=stream_mode)
 
         for index in range(start, start + count):
             if pause.is_set():
                 break
-            begin = time.perf_counter()
             file = files[index]
             pixels = data.read(frame_bytes)
             if len(pixels) != frame_bytes:
                 raise RuntimeError(f"Prepared data is incomplete for {file.name}. Prepare the folder again.")
             frame = Frame(pixels, width, height, mode)
             if streamer is None:
-                result = run_frame(frame, transform, link, ip)
-                output, cycles = result.output, result.cycles
-                error = "" if result.passed else (result.log or "JOB FAIL")
+                result = run_frame(frame, transform, link, ip, engine=engine)
+                if not result.passed:
+                    raise RuntimeError(f"Playback failed on {file.name}.\n{result.log or 'JOB FAIL'}")
+                output, timing = result.output, result.timing
             else:
                 samples = np.frombuffer(frame.pixels, dtype=np.uint8).reshape(height, width)
                 pixels, result, _ = streamer.frame(samples, b)
-                output, cycles = pixels.tobytes(), result["cycles"]
+                output = pixels.tobytes()
                 _, differing = verify_frame(index, frame.pixels, width, height, b, output, stream_mode)
-                error = f"JOB FAIL: {differing:,} differing bytes" if differing else ""
-            frame_seconds = time.perf_counter() - begin
-            times.append(frame_seconds)
-            latest.append(PlaybackFrame(index + 1, frame, output, cycles, len(times) / sum(times)))
-            if error:
-                raise RuntimeError(f"Playback failed on {file.name}.\n{error}")
+                if differing:
+                    raise RuntimeError(f"Playback failed on {file.name}.\nJOB FAIL: {differing:,} differing bytes")
+                timing = engine_timing(engine, result)
+            recent_seconds.append(timing.seconds)
+            fps = len(recent_seconds) / sum(recent_seconds)
+            latest.append(PlaybackFrame(index + 1, frame, output, timing.cycles, fps))
             matched += 1
-            elapsed += frame_seconds
-        return matched, elapsed
+            total_cycles += timing.cycles
+            total_seconds += timing.seconds
+        return matched, total_cycles, total_seconds
     finally:
         if streamer is not None:
             streamer.close()
@@ -233,7 +270,8 @@ def play_frames(files, data, start, count, dimensions, mode, transform, board, p
 class Preview(ttk.Frame):
     def __init__(self, parent, title):
         super().__init__(parent, style="Card.TFrame", padding=10)
-        ttk.Label(self, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        self.title = ttk.Label(self, text=title, style="CardTitle.TLabel")
+        self.title.pack(anchor="w")
         self.image = None
         self.photo = None
         self.surface = tk.Label(self, bg=FIELD, fg=MUTED, text="", width=1, height=1,
@@ -282,6 +320,7 @@ class Demo:
         self.board_status = tk.StringVar(value="Board idle")
         self.single_status = tk.StringVar(value="Choose an image to begin.")
         self.link = tk.StringVar(value="JTAG")
+        self.engine = tk.StringVar(value="FPGA")
         self.bundle = tk.StringVar(value="JTAG with OLED")
         self.ip = tk.StringVar(value=eth.BOARD_IP)
         self.paths = {key: tk.StringVar() for key in ("Bitstream", "PS initialization", "ARM ELF")}
@@ -291,7 +330,7 @@ class Demo:
         self.width, self.height = tk.StringVar(value="128"), tk.StringVar(value="96")
         self.playback_folder = tk.StringVar(value="No folder selected")
         self.playback_status = tk.StringVar(value="Choose a folder of numbered JPG or PNG frames.")
-        self.playback_fps = tk.StringVar(value="Playback FPS: --")
+        self.playback_fps = tk.StringVar(value="FPGA FPS: --")
         self.playback_mode = tk.StringVar(value="Grayscale")
         self.playback_transform = tk.StringVar(value="Rotate 15 deg")
         self.playback_width, self.playback_height = tk.StringVar(value="128"), tk.StringVar(value="96")
@@ -300,6 +339,7 @@ class Demo:
         for value in (self.mode, self.width, self.height):
             value.trace_add("write", self._invalidate_input)
         self.transform.trace_add("write", self._invalidate_result)
+        self.engine.trace_add("write", self._select_engine)
         for value in (self.ip, *self.paths.values()):
             value.trace_add("write", self._invalidate_board)
         self.ip.trace_add("write", lambda *_: self._refresh())
@@ -428,7 +468,9 @@ class Demo:
         ttk.Label(row, text="Build preset", style="Card.TLabel").pack(side="left", padx=(0, 5))
         self.bundle_combo = self._combo(
             row, self.bundle, (*BUNDLES[self.link.get()], CUSTOM_FILES), 20, self._select_bundle)
-        self.bundle_combo.pack(side="left")
+        self.bundle_combo.pack(side="left", padx=(0, 14))
+        ttk.Label(row, text="Engine", style="Card.TLabel").pack(side="left", padx=(0, 5))
+        self._combo(row, self.engine, ENGINES, 7).pack(side="left")
         for number, (key, suffix) in enumerate(
                 (("Bitstream", ".bit"), ("PS initialization", ".tcl"), ("ARM ELF", ".elf")), 2):
             ttk.Label(box, text=key, style="Card.TLabel").grid(row=number, column=0, sticky="w", padx=(0, 8))
@@ -449,7 +491,8 @@ class Demo:
         settings = ttk.Frame(parent, style="Card.TFrame")
         settings.pack(fill="x", pady=(0, 7))
         ttk.Label(settings, text="Mode", style="Card.TLabel").pack(side="left", padx=(0, 5))
-        self._combo(settings, self.mode, MODES, 12).pack(side="left", padx=(0, 12))
+        self.single_mode_combo = self._combo(settings, self.mode, MODES, 12)
+        self.single_mode_combo.pack(side="left", padx=(0, 12))
         ttk.Label(settings, text="Image size", style="Card.TLabel").pack(side="left", padx=(0, 5))
         self._entry(settings, self.width, 6).pack(side="left")
         ttk.Label(settings, text="x", style="CardCaption.TLabel").pack(side="left", padx=5)
@@ -482,7 +525,8 @@ class Demo:
         settings = ttk.Frame(parent, style="Card.TFrame")
         settings.pack(fill="x", pady=(0, 7))
         ttk.Label(settings, text="Mode", style="Card.TLabel").pack(side="left", padx=(0, 5))
-        self._combo(settings, self.playback_mode, MODES, 12).pack(side="left", padx=(0, 12))
+        self.playback_mode_combo = self._combo(settings, self.playback_mode, MODES, 12)
+        self.playback_mode_combo.pack(side="left", padx=(0, 12))
         ttk.Label(settings, text="Frame size", style="Card.TLabel").pack(side="left", padx=(0, 5))
         self._entry(settings, self.playback_width, 6).pack(side="left")
         ttk.Label(settings, text="x", style="CardCaption.TLabel").pack(side="left", padx=5)
@@ -541,6 +585,24 @@ class Demo:
             # Default to the tested Ethernet release, or the OLED-enabled JTAG release.
             self.bundle.set("Standard (no OLED)" if self.link.get() == "Ethernet" else "JTAG with OLED")
             self._select_bundle()
+
+    def _select_engine(self, *_):
+        engine = self.engine.get()
+        modes = ("Grayscale",) if engine == "ARM" else tuple(MODES)
+        self.single_mode_combo.configure(values=modes)
+        self.playback_mode_combo.configure(values=modes)
+        self.single_views[2].title.configure(text=f"{engine} Output")
+        self.playback_views[1].title.configure(text=f"{engine} Output Frame")
+        if self.mode.get() not in modes:
+            self.mode.set("Grayscale")
+        else:
+            self._invalidate_result()
+        if self.playback_mode.get() not in modes:
+            self.playback_mode.set("Grayscale")
+        else:
+            self._reset_playback()
+        self.status.set("ARM selected. The software baseline supports grayscale images." if engine == "ARM"
+                        else "FPGA selected. Choose Grayscale or Bayer A.")
 
     def _config(self):
         link = LINKS[self.link.get()]
@@ -650,16 +712,24 @@ class Demo:
     def _run(self):
         frame, config, transform = self.prepared, self.board, TRANSFORMS[self.transform.get()]
         self._invalidate_result()
-        self.single_status.set("Waiting for the FPGA readback...")
-        self._submit("Sending the image and reading the FPGA result...",
-                     lambda: run_frame(frame, transform, *config), self._frame_ready)
+        engine = self.engine.get()
+        self.single_status.set(f"Waiting for the {engine} readback...")
+        self._submit(f"Sending the image and reading the {engine} result...",
+                     lambda: run_frame(frame, transform, *config, engine=engine), self._frame_ready)
 
     def _frame_ready(self, result):
         self.result = result
         self._log(result.log)
         self.single_views[2].show(frame_image(result.output, self.prepared))
-        self.single_status.set(f"FPGA readback received | {result.cycles:,} cycles")
+        self.single_status.set(f"{self.engine.get()} readback received{self._single_timing_text()}")
         self.status.set("Click Verify Output to reveal the reference and the comparison.")
+
+    def _single_timing_text(self):
+        timing = self.result.timing
+        if timing is None:
+            return ""
+        label = cycle_label(self.engine.get(), timing.cycles)
+        return f" | {label} | {1 / timing.seconds:.2f} FPS"
 
     def _verify(self):
         frame, result = self.prepared, self.result
@@ -669,7 +739,7 @@ class Demo:
         self.single_views[1].show(frame_image(result.expected, frame))
         self.verified = True
         verdict = "JOB PASS" if result.passed and diff == 0 else "JOB FAIL"
-        self.single_status.set(f"{verdict} | {diff:,} differing bytes | {result.cycles:,} FPGA cycles")
+        self.single_status.set(f"{verdict} | {diff:,} differing bytes{self._single_timing_text()}")
         self.status.set("Output verified. Save a PNG or run another image." if verdict == "JOB PASS" else
                         "The job failed one or more checks. See Operation Log for details.")
         self._refresh()
@@ -702,7 +772,7 @@ class Demo:
 
     def _reset_playback(self, *_):
         self.playback_index = 0
-        self.playback_fps.set("Playback FPS: --")
+        self.playback_fps.set(f"{self.engine.get()} FPS: --")
         if not self.playback_files:
             hint = "Choose a folder of numbered JPG or PNG frames."
         elif self.prepared_playback is None:
@@ -759,14 +829,15 @@ class Demo:
         count = 1 if single else len(self.playback_files) - start
         board = self.board
         link_label = self.link.get()
+        engine = self.engine.get()
         self.pause_playback.clear()
         self.playback_active = True
-        self.playback_fps.set("Playback FPS: --")
+        self.playback_fps.set(f"{engine} FPS: --")
         self.playback_status.set(f"{link_label} | Processing frame {start + 1} of {len(self.playback_files)}...")
         files, data = self.playback_files, self.prepared_playback
         self._submit(f"Running playback over {link_label}...",
                      lambda: play_frames(files, data, start, count, size, mode, transform, board,
-                                         self.pause_playback, self.latest_frame),
+                                         self.pause_playback, self.latest_frame, engine=engine),
                      lambda summary: self._playback_done(single, summary, files[start].parent,
                                                          link_label, mode, size, transform, count))
 
@@ -780,9 +851,11 @@ class Demo:
         self.playback_index = result.number
         self.playback_views[0].show(frame_image(result.source.pixels, result.source))
         self.playback_views[1].show(frame_image(result.output, result.source))
-        self.playback_fps.set(f"Playback FPS: {result.fps:.2f}")
+        engine = self.engine.get()
+        self.playback_fps.set(f"{engine} FPS: {result.fps:.2f}")
         self.playback_status.set(
-            f"{self.link.get()} | Frame {result.number} of {len(self.playback_files)} | {result.cycles:,} FPGA cycles")
+            f"{self.link.get()} | Frame {result.number} of {len(self.playback_files)} | "
+            f"{cycle_label(engine, result.cycles)}")
 
     def _playback_done(self, single, summary, folder, link, mode, size, transform, requested):
         if self.playback_index == len(self.playback_files):
@@ -792,30 +865,34 @@ class Demo:
         else:
             status = "Playback paused."
         self.playback_status.set(status)
-        matched, elapsed = summary
+        matched, total_cycles, total_seconds = summary
         if not single and matched:
-            fps = matched / elapsed
+            engine = self.engine.get()
+            fpga = engine == "FPGA"
+            log_path = PLAYBACK_LOG if fpga else PLAYBACK_LOG.with_name("playback_arm_fps.csv")
+            fps = matched / total_seconds
             run_status = "Complete" if matched == requested else "Paused"
             columns = ("timestamp", "connection", "mode", "width", "height", "transform",
-                       "folder", "requested_frames", "matched_frames", "processing_seconds",
-                       "average_fps", "status")
+                       "folder", "requested_frames", "matched_frames",
+                       "fpga_cycles" if fpga else "estimated_arm_cycles",
+                       f"{engine.lower()}_seconds", f"average_{engine.lower()}_fps", "status")
             row = (datetime.now().astimezone().isoformat(timespec="seconds"), link, mode, *size, transform,
-                   str(folder), requested, matched, f"{elapsed:.6f}", f"{fps:.2f}", run_status)
-            self.playback_fps.set(f"Average Playback FPS: {fps:.2f}")
+                   str(folder), requested, matched, total_cycles, f"{total_seconds:.9f}", f"{fps:.2f}", run_status)
+            self.playback_fps.set(f"Average {engine} FPS: {fps:.2f}")
             message = (f"{link} | {mode} | {size[0]} x {size[1]} | {transform} | "
-                       f"{matched}/{requested} frames matched | {fps:.2f} average FPS")
+                       f"{matched}/{requested} frames matched | {fps:.2f} average {engine} FPS")
             try:
-                PLAYBACK_LOG.parent.mkdir(parents=True, exist_ok=True)
-                with PLAYBACK_LOG.open("a", encoding="utf-8", newline="") as stream:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8", newline="") as stream:
                     writer = csv.writer(stream)
                     if stream.tell() == 0:
                         writer.writerow(columns)
                     writer.writerow(row)
             except OSError as error:
-                self._log(f"{message}\nCould not save {PLAYBACK_LOG}: {error}")
+                self._log(f"{message}\nCould not save {log_path}: {error}")
                 self.status.set(f"{status} FPS available in Operation Log.")
                 return
-            self._log(f"{message}\nSaved to {PLAYBACK_LOG}")
+            self._log(f"{message}\nSaved to {log_path}")
         self.status.set(status)
 
     def _log(self, message):
@@ -856,8 +933,8 @@ class Demo:
                     self.playback_status.set("Folder preparation failed. See Operation Log.")
                 elif was_playing:
                     self.playback_status.set("Playback failed. See Operation Log.")
-                elif self.single_status.get().startswith("Waiting for the FPGA"):
-                    self.single_status.set("No FPGA output received for this run.")
+                elif self.single_status.get().startswith("Waiting for the"):
+                    self.single_status.set(f"No {self.engine.get()} output received for this run.")
                 self._error(error)
             self._refresh()
         self.root.after(12, self._tick)
