@@ -32,6 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from amd_tools import irq_saves_vfp          # noqa: E402
 
 # Step 5.3: PATRM_VARIANT=bayer_a, PATRM_REV=c|d selects separate XSA/workspace/ELF.
+# Step 6.4: PATRM_VARIANT=bayer_b selects the Option B XSA/workspace/ELF.
+# PATRM_OLED=1 enables the Rev D Bayer A OLED demo and uses the rev_d_oled bundle.
 # The default gray build and its verified ELF location are unchanged.
 
 # Platform creation runs sdtgen, which is in Vivado's bin folder and is not on the PATH that vitis sets up.
@@ -42,11 +44,17 @@ REPO = Path(__file__).resolve().parents[2]
 # verified Rev D bundle that is tracked in git (results/hw/rev D/patrm_gray.xsa), so a fresh clone can build.
 VARIANT = os.environ.get("PATRM_VARIANT", "gray")
 REV = os.environ.get("PATRM_REV", "c").lower()
+OLED = os.environ.get("PATRM_OLED", "0")
+if OLED not in ("0", "1"):
+    raise ValueError("PATRM_OLED must be 0 or 1")
+OLED = OLED == "1"
+if OLED and (VARIANT != "bayer_a" or REV != "d" or os.environ.get("PATRM_XSA")):
+    raise ValueError("PATRM_OLED=1 requires PATRM_VARIANT=bayer_a, PATRM_REV=d and no PATRM_XSA override")
 if VARIANT not in ("gray", "bayer_a", "bayer_b") or REV not in ("c", "d"):
     raise ValueError("PATRM_VARIANT must be gray|bayer_a|bayer_b; PATRM_REV must be c|d")
 ARTIFACT_DIR = REPO / "results" / "hw"
 if VARIANT != "gray":                          # bayer_a (step 5.3) or bayer_b (step 6.4)
-    ARTIFACT_DIR = ARTIFACT_DIR / VARIANT / f"rev_{REV}"
+    ARTIFACT_DIR = ARTIFACT_DIR / VARIANT / (f"rev_{REV}_oled" if OLED else f"rev_{REV}")
 XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else ARTIFACT_DIR / f"patrm_{VARIANT}.xsa"
 if VARIANT == "gray" and not os.environ.get("PATRM_XSA") and (REV == "d" or not XSA.is_file()):
     XSA = REPO / "results" / "hw" / "rev D" / "patrm_gray.xsa"
@@ -68,6 +76,8 @@ if OPT not in ("O2", "O3"):
     sys.exit(1)
 SUFFIX = "" if OPT == "O2" else "_o3"
 BUILD_SUFFIX = "" if VARIANT == "gray" else f"_{VARIANT}_rev{REV}"
+if OLED:
+    BUILD_SUFFIX += "_oled"
 WORKSPACE = REPO / "build" / "vitis" / f"patrm_app{SUFFIX}{BUILD_SUFFIX}"
 ELF_OUT = ARTIFACT_DIR / f"patrm_app{SUFFIX}.elf"
 PLATFORM = f"patrm_{VARIANT}_plat"
@@ -83,6 +93,11 @@ REQUIRED_FLAGS = ("-Wall", "-Wextra", "-Werror", f"-{OPT}")
 SETTINGS = {"USER_COMPILE_WARNINGS_ALL": "-Wall", "USER_COMPILE_WARNINGS_EXTRA": "-Wextra",
             "USER_COMPILE_WARNINGS_AS_ERRORS": "-Werror", "USER_COMPILE_OPTIMIZATION_LEVEL": f"-{OPT}",
             "USER_COMPILE_OTHER_FLAGS": f"-std=gnu11 -DPATRM_APP_OPT_LEVEL={OPT[1]}"}
+
+if OLED:
+    SOURCES += [("sw/patrm_app", "oled.c"), ("sw/patrm_app", "oled.h")]
+    C_FILES += ("oled.c",)
+    SETTINGS["USER_COMPILE_OTHER_FLAGS"] += " -DPATRM_OLED=1"
 
 
 def remove_read_only(func, path, _exc):
