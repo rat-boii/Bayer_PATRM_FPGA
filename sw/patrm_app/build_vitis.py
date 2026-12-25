@@ -32,6 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from amd_tools import irq_saves_vfp          # noqa: E402
 
 # Step 5.3: PATRM_VARIANT=bayer_a, PATRM_REV=c|d selects separate XSA/workspace/ELF.
+# Step 6.4: PATRM_VARIANT=bayer_b selects the Option B XSA/workspace/ELF.
+# PATRM_OLED=1 enables the Rev D Bayer A OLED demo and uses the rev_d_oled bundle.
 # The default gray build and its verified ELF location are unchanged.
 
 # Platform creation runs sdtgen, which is in Vivado's bin folder and is not on the PATH that vitis sets up.
@@ -48,10 +50,10 @@ if OLED not in ("0", "1"):
 OLED = OLED == "1"
 if OLED and (VARIANT != "bayer_a" or REV != "d" or os.environ.get("PATRM_XSA")):
     raise ValueError("PATRM_OLED=1 requires PATRM_VARIANT=bayer_a, PATRM_REV=d and no PATRM_XSA override")
-if VARIANT not in ("gray", "bayer_a") or REV not in ("c", "d"):
-    raise ValueError("PATRM_VARIANT must be gray|bayer_a; PATRM_REV must be c|d")
+if VARIANT not in ("gray", "bayer_a", "bayer_b") or REV not in ("c", "d"):
+    raise ValueError("PATRM_VARIANT must be gray|bayer_a|bayer_b; PATRM_REV must be c|d")
 ARTIFACT_DIR = REPO / "results" / "hw"
-if VARIANT == "bayer_a":
+if VARIANT != "gray":                          # bayer_a (step 5.3) or bayer_b (step 6.4)
     ARTIFACT_DIR = ARTIFACT_DIR / VARIANT / (f"rev_{REV}_oled" if OLED else f"rev_{REV}")
 XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else ARTIFACT_DIR / f"patrm_{VARIANT}.xsa"
 if VARIANT == "gray" and not os.environ.get("PATRM_XSA") and (REV == "d" or not XSA.is_file()):

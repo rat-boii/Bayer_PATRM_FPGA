@@ -1,7 +1,11 @@
-# Block design, bitstream and XSA of the gray / Bayer Option A engine (steps 4.1, 5.3).
-# Extra arguments: variant=gray|bayer_a (default gray), rev=c|d (default c), oled=0|1 (Rev D Bayer A demo).
+# Block design, bitstream and XSA of the gray / Bayer engine (steps 4.1, 5.3, 6.3; optional Rev D OLED demo).
+# Extra arguments: variant=gray|bayer_a|bayer_b (default gray), rev=c|d (default c), fclk=<MHz>, oled=0|1.
 # Option A outputs: results/hw/bayer_a/rev_c|rev_d/patrm_bayer_a.{bit,xsa}, ps7_init.tcl and reports.
+# Option B (step 6.3): variant=bayer_b builds MODES 7 (gray + A + B), BUILD_TYPE 2 -> results/hw/bayer_b/rev_c|rev_d/.
 # Example: vivado -mode batch -source ../../vivado/build.tcl -tclargs variant=bayer_a rev=d
+# fclk=<MHz> (default 100, D8): reduced-clock exception for the Option B experiment only (team decision 2026-11-28).
+# Such a build gets the suffix _<f>mhz in its project and output folder
+# (results/hw/<variant>/rev_<r>_<f>mhz/), so no 100 MHz result is overwritten.
 # Batch and reproducible: the project is created from nothing under build/vivado/<name>, nothing is edited by hand.
 #
 # Run from build/vivado (keeps Vivado's .jou/.log out of the repo):
@@ -30,14 +34,15 @@ set buf_size   0x01000000
 set rtl_names  {axil_regs ctrl_fsm bayer_seq block_planner coord_gen prefetch_ctrl axi_rd_master line_buf pixel_fetch
                 bilinear_interp out_fifo axi_wr_master bayer_geometry bayer_store bayer_merge bayer_lanes patrm_top}
 
-array set opt {ila 0 bd_only 0 sim 0 variant gray rev c oled 0}
+array set opt {ila 0 bd_only 0 sim 0 variant gray rev c fclk 100 oled 0}
 # vivado.bat on Windows splits "ila=1" at the "=", so the script receives "ila" "1"; both forms are accepted
 set args_text [regsub -all {=} [join $argv " "] " "]
 foreach {k v} $args_text {
-    if {![info exists opt($k)]} { error "unknown argument '$k' (use ila, bd_only, sim, variant=gray|bayer_a, rev=c|d, oled=0|1)" }
+    if {![info exists opt($k)]} { error "unknown argument '$k' (use ila, bd_only, sim, variant=gray|bayer_a|bayer_b, rev=c|d, fclk=<MHz>, oled=0|1)" }
     if {$k in {ila bd_only sim oled} && $v ni {0 1}} { error "$k must be 0 or 1" }
-    if {$k eq "variant" && $v ni {gray bayer_a}} { error "variant must be gray or bayer_a" }
+    if {$k eq "variant" && $v ni {gray bayer_a bayer_b}} { error "variant must be gray, bayer_a or bayer_b" }
     if {$k eq "rev" && $v ni {c d}} { error "rev must be c or d" }
+    if {$k eq "fclk" && (![string is integer -strict $v] || $v < 10 || $v > 150)} { error "fclk must be 10..150 MHz" }
     set opt($k) $v
 }
 if {$opt(ila) && $opt(sim)} { error "sim=1 simulates the design without the ILA; do not combine it with ila=1" }
@@ -46,25 +51,32 @@ if {$opt(oled) && ($opt(variant) ne "bayer_a" || $opt(rev) ne "d" || $opt(ila) |
 }
 # Preserve the existing gray/Rev C defaults (D18); explicit Rev D selects its own DDR part.
 set ddr_part [expr {$opt(rev) eq "d" ? "MT41K128M16 JT-125" : "MT41J128M16 HA-15E"}]
-set modes [expr {$opt(variant) eq "bayer_a" ? 3 : 1}]
-set build_type [expr {$opt(variant) eq "bayer_a" ? 1 : 0}]
+set modes      [dict get {gray 1 bayer_a 3 bayer_b 7} $opt(variant)]       ;# bit n = CTRL.MODE n built
+set build_type [dict get {gray 0 bayer_a 1 bayer_b 2} $opt(variant)]
 set artifact "patrm_$opt(variant)"
 if {$opt(ila)} { append artifact _ila }
 set name $artifact
 if {$opt(variant) ne "gray" || $opt(rev) ne "c"} { append name "_rev$opt(rev)" }
 if {$opt(sim)} { append name _sim }
+set fclk_mhz $opt(fclk)
+if {$fclk_mhz != 100 && $opt(variant) ne "bayer_b"} {
+    error "fclk other than 100 MHz is reserved for the Option B experiment (D8 exception)"
+}
+if {$fclk_mhz != 100} { append name "_${fclk_mhz}mhz" }
 if {$opt(oled)} { append name _oled }
 set prj [file join $repo build vivado $name]
 set out [file join $repo results hw]
 if {$opt(variant) ne "gray"} {
-    set out [file join $out $opt(variant) "rev_$opt(rev)"]
+    set rev_folder "rev_$opt(rev)"
+    if {$fclk_mhz != 100} { append rev_folder "_${fclk_mhz}mhz" }
+    if {$opt(oled)} { append rev_folder _oled }
+    set out [file join $out $opt(variant) $rev_folder]
 } elseif {$opt(rev) eq "d"} {
     set out [file join $out {rev D}]
 }
-if {$opt(oled)} { set out [file join $repo results hw bayer_a rev_d_oled] }
 file mkdir $out
 proc note {s} { puts "BUILD: $s" }
-note "variant $opt(variant), Rev $opt(rev), MODES $modes, BUILD_TYPE $build_type, DDR $ddr_part"
+note "variant $opt(variant), Rev $opt(rev), MODES $modes, BUILD_TYPE $build_type, DDR $ddr_part, FCLK0 $fclk_mhz MHz"
 note "output directory $out"
 proc hex32 {v} { return [format 0x%08X [expr {$v & 0xFFFFFFFF}]] }
 proc n_msg {sev} { return [get_msg_config -count -severity $sev] }
@@ -182,6 +194,16 @@ if {$opt(oled)} {
 }
 # interrupt -> IRQ_F2P[0]
 connect_bd_net [get_bd_pins patrm_0/interrupt] [get_bd_pins processing_system7_0/IRQ_F2P]
+# Reduced-clock experiment builds (fclk != 100): rtl/patrm_top.v declares FREQ_HZ 100000000 on aclk and its three AXI
+# interfaces, so give them the PS's actual FCLK0 frequency (the divider result, e.g. 15151515 Hz), or validation fails.
+if {$fclk_mhz != 100} {
+    set f_act [get_property CONFIG.FREQ_HZ [get_bd_pins processing_system7_0/FCLK_CLK0]]
+    set_property -dict [list CONFIG.FREQ_HZ.VALUE_SRC USER CONFIG.FREQ_HZ $f_act] [get_bd_pins patrm_0/aclk]
+    foreach i {s_axi m_axi_hp0 m_axi_hp1} {
+        set_property -dict [list CONFIG.FREQ_HZ.VALUE_SRC USER CONFIG.FREQ_HZ $f_act] [get_bd_intf_pins patrm_0/$i]
+    }
+    note "reduced clock: patrm_0 aclk and AXI interfaces set to FREQ_HZ $f_act"
+}
 
 if {$opt(ila)} {                                           ;# debug option only (D9)
     set clk_port [create_bd_port -dir O -type clk ila_clk]  ;# to the native ILA in the top level (ila_wrapper.tcl)

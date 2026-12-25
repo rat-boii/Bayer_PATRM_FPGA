@@ -38,7 +38,7 @@ TRANSFORMS = {
 }
 BUNDLES = {
     "JTAG": {"Standard (no OLED)": "rev_d", "JTAG with OLED": "rev_d_oled"},
-    "Ethernet": {"Standard (no OLED)": "rev_d", "Ethernet with OLED": "rev_d_eth_oled"},
+    "Ethernet": {"Standard (no OLED)": "rev_d", "Ethernet with OLED": "rev_d_oled"},
 }
 CUSTOM_FILES = "Custom Files"
 ARTIFACTS = ROOT / "results" / "hw" / "bayer_a"

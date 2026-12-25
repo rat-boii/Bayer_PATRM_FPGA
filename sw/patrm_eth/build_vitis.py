@@ -17,6 +17,7 @@ Checks: every template .c file compiled with the required flags, no compiler war
 XSA: environment variable PATRM_XSA if set; else results/hw/patrm_gray.xsa; else the tracked Rev D bundle.
 Step 10.4: PATRM_VARIANT=bayer_a PATRM_REV=d builds from results/hw/bayer_a/rev_d/patrm_bayer_a.xsa and writes
 results/hw/bayer_a/rev_d/patrm_eth.elf (gray and Bayer A jobs; MDIO already on MIO 52/53 in that XSA).
+Step 6.4: PATRM_VARIANT=bayer_b PATRM_REV=c|d builds from results/hw/bayer_b/rev_<rev>/patrm_bayer_b.xsa.
 Set PATRM_OLED=1 with PATRM_VARIANT=bayer_a and PATRM_REV=d to build from the OLED XSA in
 results/hw/bayer_a/rev_d_oled and write patrm_eth.elf there. Leave PATRM_XSA unset for this build.
 """
@@ -41,21 +42,21 @@ REPO = Path(__file__).resolve().parents[2]
 # workspace, and writes results/hw/bayer_a/rev_<rev>/patrm_eth.elf next to that bundle. The gray default is unchanged.
 VARIANT = os.environ.get("PATRM_VARIANT", "gray")
 REV = os.environ.get("PATRM_REV", "d").lower()
-if VARIANT not in ("gray", "bayer_a") or REV not in ("c", "d"):
-    raise ValueError("PATRM_VARIANT must be gray|bayer_a; PATRM_REV must be c|d")
 OLED_SETTING = os.environ.get("PATRM_OLED", "0")
 if OLED_SETTING not in ("0", "1"):
     raise ValueError("PATRM_OLED must be 0 or 1")
 OLED = OLED_SETTING == "1"
 if OLED and (VARIANT != "bayer_a" or REV != "d" or os.environ.get("PATRM_XSA")):
     raise ValueError("PATRM_OLED=1 requires PATRM_VARIANT=bayer_a, PATRM_REV=d and no PATRM_XSA override")
-if VARIANT == "bayer_a":
+if VARIANT not in ("gray", "bayer_a", "bayer_b") or REV not in ("c", "d"):
+    raise ValueError("PATRM_VARIANT must be gray|bayer_a|bayer_b; PATRM_REV must be c|d")
+if VARIANT != "gray":
     suffix = "_oled" if OLED else ""
-    A_DIR = REPO / "results" / "hw" / "bayer_a" / f"rev_{REV}{suffix}"
-    XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else A_DIR / "patrm_bayer_a.xsa"
-    WORKSPACE = REPO / "build" / "vitis" / f"patrm_eth_bayer_a_rev{REV}{suffix}"
+    A_DIR = REPO / "results" / "hw" / VARIANT / f"rev_{REV}{suffix}"
+    XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else A_DIR / f"patrm_{VARIANT}.xsa"
+    WORKSPACE = REPO / "build" / "vitis" / f"patrm_eth_{VARIANT}_rev{REV}{suffix}"
     ELF_OUT = A_DIR / "patrm_eth.elf"
-    PLATFORM = f"patrm_eth_bayer_a_rev{REV}{suffix}_plat"
+    PLATFORM = f"patrm_eth_{VARIANT}_rev{REV}{suffix}_plat"
 else:
     XSA = Path(os.environ["PATRM_XSA"]) if os.environ.get("PATRM_XSA") else REPO / "results" / "hw" / "patrm_gray.xsa"
     if not os.environ.get("PATRM_XSA") and not XSA.is_file():
